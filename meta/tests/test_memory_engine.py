@@ -1,0 +1,395 @@
+#!/usr/bin/env python3
+"""记忆引擎回归测试:python3 meta/tests/test_memory_engine.py
+
+读操作打在真实记忆库上;写操作打在 vault 的临时副本上,不碰真库。
+全程不起子进程:复制副本用 shutil,测命令行直接在进程内调 main()。
+
+依赖真实个人语料的断言(召回校准、真实笔记命中)仅在语料存在时运行;
+开源仓库里只有虚构样例,这些测试自动跳过,引擎行为测试照常运行。
+"""
+import contextlib
+import io
+import json
+import os
+import pathlib
+import shutil
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+META = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(META))
+import memory_cli  # noqa: E402
+import memory_engine as e  # noqa: E402
+import memory_hook  # noqa: E402
+
+# 依赖真实个人语料的断言(召回校准、真实笔记命中)仅在语料存在时运行;
+# 开源仓库里只有虚构样例,这些测试自动跳过,引擎行为测试照常运行。
+REAL_CORPUS = (e.root("vault") / "Entities" / "user-style.md").exists()
+needs_real_corpus = unittest.skipUnless(REAL_CORPUS, "依赖真实个人记忆库语料")
+
+HITS = [  # (提问, 应被直接命中的 slug)——多数取自真实对话
+    ("那和tencentdb agent memory是不是差不多的项目", "TencentDB-Agent-Memory-分层记忆引擎-学习笔记"),
+    ("那这个reme我能在obsidian上迁移思想吗", "ReMe-文件即记忆的本地优先Agent记忆系统-学习笔记"),
+    ("obsidian里面的smart connection都是些什么东西", "obsidian-agent-memory-research"),
+    ("现在这个记忆库和mnemon差不多了吗", "dsh-deepseek-harness"),
+    ("日报工作台改完前端怎么部署", "workbench-deploy-after-change"),
+    ("gitee上PR能不能改目标分支", "gitee-pr-base-change-limitation"),
+    ("lark-cli 编辑飞书文档有什么坑", "lark-doc-block-edit-pitfalls"),
+    ("brainstorming 还要不要用", "brainstorming-retired-grilling"),
+    ("清理缓存要注意什么", "cache-cleanup-routine"),
+    ("周报怎么整理", "weekly-report-prompt"),
+]
+SILENT = ["好的", "补一下", "开始吧", "今天天气怎么样", "可以集成他的优点", "帮我写个学习笔记", "这个项目叫什么名字"]
+STOP_NOTE = dict(title="zcode-stop-hook-budget", description="ZCode 的 Stop 钩子每轮最多请求继续三次",
+                 folder="Patterns", text="ZCode 的 Stop 钩子一轮里最多请求继续三次,超过就不再拦。")
+
+
+def slugs(r, kind=None):
+    return [i["slug"] for i in r["items"] if kind is None or i["kind"] == kind]
+
+
+def run_cli(argv):
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+        code = memory_cli.main(argv)
+    return code, out.getvalue()
+
+
+@needs_real_corpus
+class RecallTests(unittest.TestCase):
+    def test_expected_notes_are_hit_directly(self):
+        for query, want in HITS:
+            with self.subTest(query=query):
+                self.assertIn(want, slugs(e.recall(query, "all"), "直接命中"))
+
+    def test_chit_chat_stays_silent(self):
+        for query in SILENT:
+            with self.subTest(query=query):
+                self.assertEqual(e.recall(query, "all")["items"], [])
+
+    def test_graph_brings_in_related_note_absent_from_prompt(self):
+        # 提问里没有 ReMe,但它经 Agent研读工作流 的链接被带出来
+        r = e.recall("那和tencentdb agent memory是不是差不多的项目", "all", limit=8)
+        self.assertIn("ReMe-文件即记忆的本地优先Agent记忆系统-学习笔记", slugs(r))
+
+    def test_items_explain_how_they_were_reached(self):
+        top = e.recall("lark-cli 编辑飞书文档有什么坑", "all")["items"][0]
+        self.assertTrue(top["why"], "直接命中应给出依据")
+        self.assertTrue(top["path"].endswith(".md"))
+
+    def test_vanished_volume_fails_soft(self):
+        old = os.environ.get("MEMORY_VAULT_ROOT")
+        os.environ["MEMORY_VAULT_ROOT"] = "/nonexistent/path"
+        try:
+            self.assertEqual(e.recall("清理缓存", "all")["items"], [])  # vault 没挂载时仍能查学习库,不抛异常
+        finally:
+            if old is None:
+                os.environ.pop("MEMORY_VAULT_ROOT", None)
+            else:
+                os.environ["MEMORY_VAULT_ROOT"] = old
+
+
+@needs_real_corpus
+class GraphTests(unittest.TestCase):
+    def test_wikilinks_are_entity_edges_and_sessions_add_temporal(self):
+        _, adj = e.build_graph(e.notes("vault"))
+        edges = [(a, b, t) for a, d in adj.items() for b, (t, _, _) in d.items()]
+        self.assertGreater(len(edges), 100, "现有 wikilink 应构成相当数量的边")
+        self.assertGreater(sum(1 for _, _, t in edges if t == "temporal"), 10, "带日期的 Sessions 笔记应贡献 temporal 边")
+        self.assertEqual({t for _, _, t in edges}, {"entity", "temporal"})
+
+
+class _CopyMixin:
+    def setUp(self):  # 每个测试一份全新副本,互不污染;副本来源跟随引擎的库根解析(真实库或开源样例库)
+        holder = tempfile.mkdtemp(prefix="vault_copy.")
+        self.tmp = os.path.join(holder, "vault")
+        shutil.copytree(e.root("vault"), self.tmp, symlinks=True, ignore=shutil.ignore_patterns(
+            ".obsidian", ".git", ".smart-env", ".workbuddy", ".trash", "__pycache__"))
+        self._old_root = os.environ.get("MEMORY_VAULT_ROOT")
+        os.environ["MEMORY_VAULT_ROOT"] = self.tmp
+        self.addCleanup(self._cleanup, holder, self._old_root)
+
+    @staticmethod
+    def _cleanup(holder, old_root):
+        if old_root is None:
+            os.environ.pop("MEMORY_VAULT_ROOT", None)
+        else:
+            os.environ["MEMORY_VAULT_ROOT"] = old_root
+        shutil.rmtree(holder, ignore_errors=True)
+
+
+@needs_real_corpus
+class RememberTests(_CopyMixin, unittest.TestCase):
+    NEW_FACT = "zcode 钩子里调用 rg 时要传绝对路径,否则相对路径会按工作目录解析。"
+    LONG = "这是一句足够长的测试记忆内容,用来通过最短长度校验。"
+
+    def known_fact(self):
+        note = next(n for n in e.notes("vault") if n.slug == "prefer-rg-for-search")
+        return e.split_facts(note.body)[0]  # 取正文里的第一句,不含 frontmatter
+
+    def test_verbatim_repeat_is_skipped(self):
+        fact = self.known_fact()
+        self.assertGreaterEqual(len(fact), 15, "取到的应是正文中一句完整的话")
+        r = e.remember(fact, "whatever-title", "原样重复的内容", "Patterns")
+        self.assertEqual(r["action"], "skipped")
+        self.assertIn("prefer-rg-for-search", r["reason"])
+
+    def test_known_part_is_dropped_and_new_part_follows_its_note(self):
+        r = e.remember(self.known_fact() + self.NEW_FACT, "rg-absolute-path", "rg 用法补充", "Patterns", dry_run=True)
+        self.assertEqual(r["action"], "appended")
+        self.assertTrue(r["path"].endswith("Patterns/prefer-rg-for-search.md"))
+        self.assertEqual(r["written"], [self.NEW_FACT])
+        self.assertEqual(r["already_known"][0]["in"], "prefer-rg-for-search")
+
+    def test_brand_new_fact_creates_note_and_rebuilds_index(self):
+        code, out = run_cli(["remember", "--json", "--title", STOP_NOTE["title"], "--folder", "Patterns",
+                             "--desc", STOP_NOTE["description"], "--text", STOP_NOTE["text"], "--source", "回归测试"])
+        self.assertEqual(code, 0, out)
+        r = json.loads(out)
+        self.assertEqual(r["action"], "created")
+        path = pathlib.Path(r["path"])
+        self.assertEqual(path.parent, pathlib.Path(self.tmp) / "Patterns")
+        fm, body = e.split_frontmatter(path.read_text(encoding="utf-8"))
+        for key in ("title:", "description:", "tags:", "folder: Patterns", "source:", "created:"):
+            self.assertTrue(any(l.startswith(key) for l in fm), "frontmatter 缺 %s" % key)
+        self.assertIn("最多请求继续三次", body)
+        self.assertIn("[[zcode-stop-hook-budget]]", (pathlib.Path(self.tmp) / "Index.md").read_text(encoding="utf-8"))
+        self.assertTrue(r["index_rebuilt"])
+
+    def test_same_title_never_overwrites(self):
+        e.remember(**STOP_NOTE)
+        before = (pathlib.Path(self.tmp) / "Patterns" / "zcode-stop-hook-budget.md").read_text(encoding="utf-8")
+        r = e.remember(STOP_NOTE["text"] + "追加一句全新的内容,长度足够通过校验。", **{k: v for k, v in STOP_NOTE.items() if k != "text"})
+        self.assertEqual(r["action"], "appended", "同名笔记已存在时应追加而不是覆盖")
+        self.assertTrue((pathlib.Path(self.tmp) / "Patterns" / "zcode-stop-hook-budget.md").read_text(encoding="utf-8").startswith(before.rstrip("\n")))
+
+    def test_receipt_lists_nearby_notes_for_linking(self):
+        # A-MEM 式近邻提醒:新记忆与既有笔记同主题时,回执应把它们列出来(排除自己)
+        r = e.remember("Gitee 的评审设置接口也不能改,只能网页端操作。", "gitee-review-settings-limit",
+                       "Gitee 评审设置限制", "Mistakes")
+        slugs = [x["slug"] for x in r["neighbors"]]
+        self.assertIn("gitee-pr-base-change-limitation", slugs, "同主题既有笔记应出现在近邻提醒里")
+        self.assertNotIn("gitee-review-settings-limit", slugs)
+
+    def test_bad_inputs_are_handled_safely(self):
+        with self.assertRaises(ValueError):  # 中文标题生成不了 slug
+            e.remember(title="中文标题不行", description="x", folder="Patterns", text=self.LONG)
+        with self.assertRaises(ValueError):  # 只能写进五个记忆文件夹
+            e.remember(title="ok-slug", description="x", folder="meta", text=self.LONG)
+        # 带路径分隔符的标题被清洗成安全 slug,落点仍在库内的记忆文件夹里
+        r = e.remember(title="../../etc/passwd", description="x", folder="Patterns", text=self.LONG, dry_run=True)
+        self.assertEqual(pathlib.Path(r["path"]), pathlib.Path(self.tmp) / "Patterns" / "etc-passwd.md")
+        self.assertFalse((pathlib.Path(self.tmp) / "Patterns" / "etc-passwd.md").exists(), "dry-run 不应落盘")
+
+
+@needs_real_corpus
+class LinkTests(_CopyMixin, unittest.TestCase):
+    def make(self):
+        e.remember(**STOP_NOTE)
+
+    def test_typed_edge_is_written_parsed_and_used_in_recall(self):
+        self.make()
+        r = e.link("zcode-stop-hook-budget", "investment-daily-report", "semantic", "仅用于回归测试的边")
+        self.assertEqual(r["action"], "linked")
+        note = next(n for n in e.notes("vault") if n.slug == "zcode-stop-hook-budget")
+        rel = e.parse_relations(note.fm)
+        self.assertEqual([(x["type"], x["to"]) for x in rel], [("semantic", "[[investment-daily-report]]")])
+        self.assertEqual(note.description, STOP_NOTE["description"], "加边不应破坏 frontmatter")
+        item = next(i for i in e.recall("Stop 钩子最多请求继续几次", "vault", limit=8)["items"]
+                    if i["slug"] == "investment-daily-report")
+        self.assertEqual(item["kind"], "图扩展")
+        self.assertIn("—semantic→", item["via"])
+
+    def test_link_is_idempotent_and_validated(self):
+        self.make()
+        e.link("zcode-stop-hook-budget", "investment-daily-report", "entity")
+        self.assertEqual(e.link("zcode-stop-hook-budget", "investment-daily-report", "entity")["action"], "exists")
+        e.link("zcode-stop-hook-budget", "oh-my-pi", "causal", "第二条边,验证已有 relations 时的追加")
+        note = next(n for n in e.notes("vault") if n.slug == "zcode-stop-hook-budget")
+        self.assertEqual(len(e.parse_relations(note.fm)), 2)
+        self.assertIn("created: ", note.text)
+        with self.assertRaises(ValueError):
+            e.link("zcode-stop-hook-budget", "oh-my-pi", "causal")  # 因果边必须带说明
+        with self.assertRaises(ValueError):
+            e.link("zcode-stop-hook-budget", "oh-my-pi", "causes", "类型名不在约定内")
+        with self.assertRaises(ValueError):
+            e.link("no-such-note", "oh-my-pi", "entity")
+
+
+class DistillTests(_CopyMixin, unittest.TestCase):
+    """分层提炼(TAM 式):Sessions 是 L0 原始证据,上层记忆提炼它;没被提炼过的要能被找出来。"""
+
+    SESSION = dict(title="2026-12-01-test-session-event", folder="Sessions",
+                   description="一次待提炼的原始事件记录", text="这次会话确认了某个尚无定论的试验性结论,有待沉淀。")
+    PROMO = dict(title="distill-target-fact", folder="Entities",
+                 description="从 Session 提炼出的稳定结论", text="试验性结论经过验证,稳定为正式结论。")
+
+    def test_new_session_is_pending_then_promotion_clears_it(self):
+        e.remember(**self.SESSION)
+        r = e.distill()
+        self.assertIn("2026-12-01-test-session-event", [x["slug"] for x in r["pending"]])
+        self.assertEqual(r["total"] - r["consolidated"], len(r["pending"]))
+        # 上层记忆提炼它:Entities → Sessions 的溯源边建立后,这篇 Sessions 从待提炼清单消失
+        e.remember(links=["2026-12-01-test-session-event:entity:提炼自该记录"], **self.PROMO)
+        r = e.distill()
+        self.assertNotIn("2026-12-01-test-session-event", [x["slug"] for x in r["pending"]])
+
+    def test_same_layer_reference_does_not_count_as_promotion(self):
+        e.remember(**self.SESSION)
+        other = dict(self.SESSION, title="2026-12-02-test-session-followup", text="后续会话引用了上次会话的记录。")
+        e.remember(links=["2026-12-01-test-session-event:entity:引用"], **other)
+        pending = [x["slug"] for x in e.distill()["pending"]]
+        self.assertIn("2026-12-01-test-session-event", pending, "同层 Sessions 的引用不算提炼")
+
+
+class SupersedeTests(_CopyMixin, unittest.TestCase):
+    """Graphiti 式"失效而非删除":supersedes 边联动旧笔记失效标注,召回降权并标注替代者。"""
+
+    PH = "releaseflow"  # ASCII 罕见词:走"全库≤4篇提到即够具体"的权重路径,测试不依赖语料规模
+
+    def test_supersedes_marks_old_note_and_demotes_it_in_recall(self):
+        e.remember("%s:旧口径为每月人工复核。" % self.PH, "old-flow-rule", "%s 旧口径" % self.PH, "Patterns")
+        e.remember("%s:新口径改为每季度自动复核。" % self.PH, "new-flow-rule", "%s 新口径" % self.PH, "Patterns")
+        self.assertIn("old-flow-rule", {i["slug"] for i in e.recall(self.PH, "vault", limit=5)["items"]})
+        r = e.link("new-flow-rule", "old-flow-rule", "supersedes", "自动复核替代人工复核")
+        self.assertEqual(r["action"], "linked")
+        self.assertTrue(r["superseded_marked"])
+        old = next(n for n in e.notes("vault") if n.slug == "old-flow-rule")
+        self.assertTrue(old.superseded())
+        self.assertIn("已被 [[new-flow-rule]] 替代", old.text)
+        self.assertEqual(e.link("new-flow-rule", "old-flow-rule", "supersedes", "再记一次")["action"], "exists", "同边幂等")
+        self.assertEqual(old.text.count("已被 [[new-flow-rule]] 替代"), 1, "指针不重复加")
+        r2 = e.recall(self.PH, "vault", limit=5)
+        items = {i["slug"]: i for i in r2["items"]}
+        self.assertEqual(items["old-flow-rule"]["superseded"], ["new-flow-rule"])
+        ranks = [i["slug"] for i in r2["items"]]
+        self.assertGreater(ranks.index("old-flow-rule"), ranks.index("new-flow-rule"), "失效笔记应被降权到替代者之后")
+
+    def test_entity_edge_does_not_mark_superseded(self):
+        e.remember("%s:某条普通相关记录。" % self.PH, "plain-note-x", "%s 相关" % self.PH, "Patterns")
+        e.remember("%s:另一条普通相关记录。" % self.PH, "plain-note-y", "%s 相关" % self.PH, "Patterns")
+        e.link("plain-note-x", "plain-note-y", "entity")
+        self.assertFalse(next(n for n in e.notes("vault") if n.slug == "plain-note-y").superseded())
+
+
+@needs_real_corpus
+class ResidentMemoryTests(_CopyMixin, unittest.TestCase):
+    """Letta 核心记忆块的启示:常驻集合数据化,prime 读 vault 文件而非硬编码。"""
+
+    def prime_ctx(self):
+        out = io.StringIO()
+        with mock.patch.object(sys, "argv", ["memory_hook.py", "prime"]), contextlib.redirect_stdout(out):
+            memory_hook.prime()
+        return json.loads(out.getvalue())["hookSpecificOutput"]["additionalContext"]
+
+    def test_prime_uses_resident_file_when_present(self):
+        p = pathlib.Path(self.tmp) / "meta" / "resident-memory.md"
+        p.write_text("# 常驻\n\n- [[oh-my-pi]]\n- [[user-style]]\n", encoding="utf-8")
+        ctx = self.prime_ctx()
+        self.assertIn("[[oh-my-pi]]", ctx)
+        self.assertIn("[[user-style]]", ctx)
+        self.assertNotIn("[[prefer-rg-for-search]]", ctx, "以文件清单为准,内置清单不再注入")
+
+    def test_prime_falls_back_when_file_missing_or_empty(self):
+        p = pathlib.Path(self.tmp) / "meta" / "resident-memory.md"
+        p.unlink()
+        self.assertIn("[[prefer-rg-for-search]]", self.prime_ctx())
+        p.write_text("# 空清单\n\n(暂无)\n", encoding="utf-8")
+        self.assertIn("[[prefer-rg-for-search]]", self.prime_ctx())
+
+
+class ReadGuardTests(unittest.TestCase):
+    def test_read_is_confined_to_memory_stores(self):
+        for bad in ("/etc/passwd", "../../../../etc/passwd"):
+            with self.subTest(path=bad), self.assertRaises(ValueError):
+                e.read(bad, store="vault")
+
+    @needs_real_corpus
+    def test_read_by_slug(self):
+        out = e.read("prefer-rg-for-search", end_line=12)
+        self.assertIn("Patterns/prefer-rg-for-search.md", out)
+
+
+@needs_real_corpus
+class HookTests(unittest.TestCase):
+    """钩子在进程内调用:喂 stdin、截 stdout。日志改写到临时目录,不碰真实日志。"""
+
+    def hook(self, cmd, stdin):
+        out = io.StringIO()
+        old_stdin = sys.stdin
+        sys.stdin = io.StringIO(stdin)
+        try:
+            with mock.patch.object(sys, "argv", ["memory_hook.py", cmd]), contextlib.redirect_stdout(out):
+                memory_hook.main()
+        finally:
+            sys.stdin = old_stdin
+        return out.getvalue()
+
+    def setUp(self):
+        log = os.path.join(tempfile.mkdtemp(prefix="hook_log."), "hints.log")
+        self.addCleanup(shutil.rmtree, os.path.dirname(log), ignore_errors=True)
+        patcher = mock.patch.object(memory_hook, "HINT_LOG", log)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.log = log
+
+    @staticmethod
+    def context_of(output):
+        return json.loads(output)["hookSpecificOutput"]
+
+    def test_prime_tells_agent_where_memory_lives_and_how_to_use_it(self):
+        spec = self.context_of(self.hook("prime", '{"source":"startup","session_id":"s1"}'))
+        self.assertEqual(spec["hookEventName"], "SessionStart")
+        ctx = spec["additionalContext"]
+        self.assertIn(str(e.root("vault")), ctx)
+        self.assertIn("[[prefer-rg-for-search]]", ctx, "常驻偏好应带上")
+        self.assertIn("remember", ctx)
+
+    def test_remind_injects_relevant_notes(self):
+        spec = self.context_of(self.hook("remind", '{"prompt":"日报工作台改完前端怎么部署"}'))
+        self.assertEqual(spec["hookEventName"], "UserPromptSubmit")
+        self.assertIn("[[workbench-deploy-after-change]]", spec["additionalContext"])
+
+    def test_remind_stays_silent_on_chit_chat_and_bad_input(self):
+        for stdin in ('{"prompt":"好的"}', '{"prompt":"今天天气怎么样"}', '{"prompt":"默认模型是什么"}', "not json", ""):
+            with self.subTest(stdin=stdin):
+                self.assertEqual(self.hook("remind", stdin), "")
+
+    def test_two_topics_in_one_question_both_stay(self):
+        # 一句话里有两个话题时,两边正相关的笔记都要在;不因某篇笔记同时提到两者就滤掉另一边
+        ctx = self.context_of(self.hook("remind", '{"prompt":"那这个reme我能在obsidian上迁移思想吗"}'))["additionalContext"]
+        self.assertIn("ReMe-文件即记忆的本地优先Agent记忆系统-学习笔记", ctx)
+        self.assertIn("obsidian-agent-memory-research", ctx)
+
+    def test_rare_word_known_only_from_body_is_still_surfaced(self):
+        # mnemon 的细节只在一篇笔记的正文里;别的笔记后来也提到这个词后,它仍要被带到
+        ctx = self.context_of(self.hook("remind", '{"prompt":"现在这个记忆库和mnemon差不多了吗"}'))["additionalContext"]
+        self.assertIn("[[dsh-deepseek-harness]]", ctx)
+        self.assertIn("ADR-20261123-memory-engine-not-mnemon", ctx)
+
+    def test_preference_statement_gets_the_right_note_and_a_nudge(self):
+        ctx = self.context_of(self.hook("remind", '{"prompt":"以后搜索一律用 rg，不要再 udp"}'))["additionalContext"]
+        self.assertIn("[[prefer-rg-for-search]]", ctx, "两个字母的 rg 也要能靠标题命中")
+        self.assertNotIn("git-commit-identity-bosc", ctx, "不能因为同样用了'不要再'这种套话就被带出来")
+        self.assertIn("写回提醒", ctx)
+        with open(self.log, encoding="utf-8") as f:
+            self.assertTrue(json.loads(f.readline())["nudge"])
+
+    def test_hooks_survive_missing_volumes(self):
+        old_v, old_s = os.environ.get("MEMORY_VAULT_ROOT"), os.environ.get("MEMORY_STUDY_ROOT")
+        os.environ["MEMORY_VAULT_ROOT"] = os.environ["MEMORY_STUDY_ROOT"] = "/nonexistent/path"
+        try:
+            self.assertEqual(self.hook("prime", '{"source":"startup"}'), "")
+            self.assertEqual(self.hook("remind", '{"prompt":"清理缓存要注意什么"}'), "")
+        finally:
+            for key, val in (("MEMORY_VAULT_ROOT", old_v), ("MEMORY_STUDY_ROOT", old_s)):
+                if val is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = val
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""记忆库 MCP server —— 把持久记忆库暴露为 MCP 工具。
+
+启动(stdio):
+    uv run --with mcp python meta/memory_mcp.py
+
+工具:
+    memory_search(query, store, limit)                     rg 检索:文件:行号 + 命中行
+    memory_read(path, start_line, end_line, store)         行号级读取(默认 1-200 行,上限 400)
+    memory_recall(query, store, limit)                     图遍历 + 词面匹配的召回,带到达路径
+    memory_remember(title, folder, description, text, …)   写一条记忆:已知的事实自动跳过,只写新的
+    memory_link(src, dst, edge_type, note)                 记一条带类型的边
+    memory_distill(store)                                  待提炼清单(Sessions 原始证据)
+    memory_index(store)                                    总索引 / 学习库清单
+
+安全:读取仅限记忆库目录之下。写入只有 memory_remember / memory_link 两个入口,它们把
+vault 的治理规则做进了代码(frontmatter 必填字段、追加不覆盖、只能写进五个记忆文件夹、
+写完重建索引),所以经 MCP 写入不会绕过规则。逻辑都在 memory_engine.py,这里只做封装。
+"""
+import json
+import pathlib
+import sys
+from typing import List, Optional
+
+try:  # mcp 2.x:FastMCP 改名 MCPServer
+    from mcp.server.mcpserver import MCPServer as _Server
+except ModuleNotFoundError:  # mcp 1.x
+    from mcp.server.fastmcp import FastMCP as _Server
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import memory_engine as e  # noqa: E402
+
+mcp = _Server("memory-vault")
+
+
+def _json(obj):
+    return json.dumps(obj, ensure_ascii=False, indent=1)
+
+
+@mcp.tool()
+def memory_search(query: str, store: str = "all", limit: int = 10) -> str:
+    """全文关键词检索(rg)。store: vault=主记忆库 / study=学习笔记库 / all。返回 文件:行号 + 命中行;拿到路径后用 memory_read 按行号展开。"""
+    return e.search(query, store, limit)
+
+
+@mcp.tool()
+def memory_read(path: str, start_line: int = 1, end_line: int = 200, store: str = "vault") -> str:
+    """按行号范围读取一篇笔记(默认 1-200 行,单次上限 400 行)。path 可为绝对路径、库内相对路径或 slug。"""
+    try:
+        return e.read(path, start_line, end_line, store)
+    except ValueError as ex:
+        return "error: %s" % ex
+
+
+@mcp.tool()
+def memory_recall(query: str, store: str = "all", limit: int = 6) -> str:
+    """按问题召回相关记忆:词面匹配打分,再沿笔记间的链接扩散;给出每篇的依据和到达路径。回答涉及用户偏好、项目事实、过往决定、踩坑经验之前先调用。"""
+    return e.format_recall(e.recall(query, store, limit))
+
+
+@mcp.tool()
+def memory_remember(title: str, folder: str, description: str, text: str, source: str = "mcp",
+                    append_to: str = "", links: Optional[List[str]] = None, dry_run: bool = False) -> str:
+    """写一条记忆。自动去重:库里已有的事实跳过并报告出处,只有新事实落盘(追加到所属笔记,或新建),写完重建索引。
+    title=英文短横线 slug;folder=Entities/Patterns/Mistakes/Decisions/Sessions 之一;description=一句话说明;
+    text=记忆内容,一句一条;append_to=指定追加到哪篇笔记;links=带类型的边,写法 "目标slug:类型:说明";
+    dry_run=True 只给方案不落盘。返回回执。"""
+    try:
+        r = e.remember(text, title=title, description=description, folder=folder, source=source,
+                       append_to=append_to or None, links=links, dry_run=dry_run)
+    except ValueError as ex:
+        return "error: %s" % ex
+    return _json(r)
+
+
+@mcp.tool()
+def memory_link(src: str, dst: str, edge_type: str, note: str = "", dry_run: bool = False) -> str:
+    """给 src 笔记记一条指向 dst 的带类型的边。edge_type: entity(相关)/causal(因果)/temporal(时间承接)/
+    semantic(语义相似)/supersedes(替代,会联动给旧笔记打失效标注)。除 entity 外 note 必填,写明为什么。同一对边已存在则不重复加。"""
+    try:
+        return _json(e.link(src, dst, edge_type, note=note, dry_run=dry_run))
+    except ValueError as ex:
+        return "error: %s" % ex
+
+
+@mcp.tool()
+def memory_distill(store: str = "vault") -> str:
+    """待提炼清单(分层记忆):还没被上层记忆(Entities/Patterns/Mistakes/Decisions)引用过的 Sessions 原始记录。
+    对仍有长期价值的,提炼成稳定结论并用 memory_remember 写入(带 links=[\"<session-slug>:entity:提炼自该记录\"] 保留溯源);
+    已过时失去提炼价值的跳过,不强行提炼。"""
+    try:
+        return _json(e.distill(store))
+    except ValueError as ex:
+        return "error: %s" % ex
+
+
+@mcp.tool()
+def memory_index(store: str = "vault") -> str:
+    """读取记忆库总索引。vault=Index.md 全文(每条一行摘要);study=学习库文件清单。"""
+    return e.index(store)
+
+
+if __name__ == "__main__":
+    mcp.run()

@@ -1,0 +1,12 @@
+# Python 字节码缓存(meta/ 下引擎的副产物)
+__pycache__/
+
+# Obsidian 运行时状态
+.obsidian/workspace.json
+.obsidian/workspace-mobile.json
+.obsidian/cache
+.smart-env/
+.trash/
+
+# 系统
+.DS_Store
