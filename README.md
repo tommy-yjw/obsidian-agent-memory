@@ -22,6 +22,11 @@ Agent 跨会话失忆;市面方案分四种模式(对比见 [DESIGN.md](DESIGN.m
 
 ## 架构
 
+<img src="docs/architecture.svg" alt="架构总览:人(Obsidian 读写 + git 自动备份)→ Markdown 记忆库(Entities / Patterns / Mistakes / Decisions / Sessions + Index.md)→ 确定性引擎 meta/memory_engine.py(recall / remember / link / distill)→ CLI / MCP / 会话钩子三入口" width="100%">
+
+<details>
+<summary>文本版架构图(便于复制、检索与纯文本环境)</summary>
+
 ```
              人(Obsidian:读/改/搜/图谱)          git 自动备份 + 裸仓镜像
                     │                                     ▲
@@ -41,6 +46,8 @@ Agent 跨会话失忆;市面方案分四种模式(对比见 [DESIGN.md](DESIGN.m
        ▼              ▼              ▼
     CLI(任何 agent)  MCP(7 工具)   会话钩子(Prime/Remind/Nudge)
 ```
+
+</details>
 
 ## 记忆分层(CoALA 分类 × TAM 提炼管线)
 
