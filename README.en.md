@@ -1,0 +1,155 @@
+# Obsidian Agent Memory
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-5D5FD6?style=flat-square)](LICENSE)
+[![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-3776AB?style=flat-square)](https://www.python.org/)
+[![Zero dependencies](https://img.shields.io/badge/dependencies-zero-success?style=flat-square)](#six-design-principles)
+[![Obsidian](https://img.shields.io/badge/Obsidian-vault-7C3AED?style=flat-square)](https://obsidian.md/)
+[![MCP](https://img.shields.io/badge/MCP-ready-0E7A6B?style=flat-square)](#quick-start)
+
+**[English](README.en.md) · [中文](README.md)**
+
+> Turn an ordinary Obsidian vault into **long-term memory shared by humans and AI agents**.
+
+Markdown files are the single source of truth. A dependency-free Python engine exposes four primitives — `recall`, `remember`, `link`, `distill` — through three entry points: **CLI**, **MCP**, and **session hooks**.
+
+**No daemon, no API key, no third-party dependencies** — your memory stays a plain note you can read, edit, back up and migrate.
+
+Every trade-off is recorded in [DESIGN.md](DESIGN.md). The methodology draws on six projects — ReMe, TencentDB Agent Memory, mnemon, Graphiti, Letta and A-MEM (see [Standing on the shoulders of giants](#standing-on-the-shoulders-of-giants)) — but the implementation is independent: roughly 1,200 lines of Python.
+
+## Why
+
+Agents forget everything between sessions. Existing approaches fall into roughly four patterns (a full comparison lives in [DESIGN.md](DESIGN.md#9-与六家的完整对照)):
+
+| Pattern | Examples | Where memory lives | Who curates it |
+|---|---|---|---|
+| LLM-embedded | Mem0, Letta | a database | the LLM |
+| File injection | Claude Code-style | prompt fragments | nobody |
+| MCP tools | claude-mem | inside the tool | the tool itself |
+| LLM-supervised engine | mnemon | SQLite | LLM + code |
+
+This project takes a different position:
+
+> **The discipline of file injection plus the automation of an engine — but the files always stay in Obsidian.**
+> Memory is not "a hidden row in a database" and not "a prompt fragment only the LLM can see". First and foremost, it is a note you own.
+
+## Six design principles
+
+1. **Files are the source of truth; software is derived.** The index (`Index.md`), the graph and the dedup ledger can all be rebuilt at any time. Delete any cache under `meta/` and nothing is lost.
+2. **The model proposes, the program adjudicates, the human sets the boundary.** The LLM decides *what* to remember and *how* to relate things; deduplication, graph traversal, invalidation and index rebuilds are deterministic code; you can correct anything from Obsidian.
+3. **Append, never overwrite. Invalidate, never delete.** Correcting an old memory means appending an update plus a date. When a new statement supersedes an old one, the old note is marked `status: superseded` and its original text is preserved (Graphiti-style).
+4. **Zero infrastructure.** Python standard library (≥3.9) and ripgrep. No database, no vector store, no API key.
+5. **Fail open.** Any problem inside a hook silently passes through. Memory is an assistant — it must never block the message stream.
+6. **Token economy.** Injections are budgeted (≤ 4 hits per prompt). Reminders fire at prompt time rather than after the answer, so no extra model round-trip is spent.
+
+## Architecture
+
+<img src="docs/architecture.en.svg" alt="Architecture overview: human (read/write in Obsidian) plus git backup → Markdown memory vault (Entities, Patterns, Mistakes, Decisions, Sessions and Index.md) → deterministic engine meta/memory_engine.py (recall, remember, link, distill) → three entry points: CLI, MCP and session hooks" width="100%">
+
+> The Chinese-language diagram lives in [docs/architecture.svg](docs/architecture.svg).
+
+## Memory taxonomy (CoALA categories × TAM distillation pipeline)
+
+| Folder | Memory type | What goes in | Matching TAM layer |
+|---|---|---|---|
+| `Sessions/` | Episodic | dated events, snapshots, raw evidence | L0 raw conversation |
+| `Entities/` | Semantic | stable facts about people, projects, tools, references — what they *are* | L1 atomic facts + L2 scenes |
+| `Patterns/`, `Mistakes/` | Procedural | reusable practices, collaboration preferences, pitfalls | L2 procedural knowledge |
+| `Decisions/` | Decision records | problem → options → choice → rationale (ADR style) | L2 consolidated |
+| resident set / user profile | Persona | preferences that hold across projects, injected at session start | L3 persona |
+
+`distill` deterministically surfaces the Sessions that no upper-layer memory references yet — that is, the ones still un-distilled L0. Distillation writes an upper-layer note with `remember --link "<session-slug>:entity:distilled from this record"`: **the provenance edge *is* the completion marker**, mirroring TAM's white-box provenance, but built into the data structure rather than a side log.
+
+## The four primitives
+
+| Primitive | What it does | Who decides |
+|---|---|---|
+| `recall "question"` | Scores by lexical match (rarity-weighted), expands two hops along typed edges, then fuses the results with RRF. Every hit carries its evidence, matched terms and arrival path; invalidated notes are downweighted and labelled with their replacement. | Code scores, the agent decides what to use |
+| `remember --title --folder --desc --text` | Sentence-level 4-gram dedup — known facts are skipped and their source reported. New facts are appended to the owning note or a new note is created; frontmatter is backfilled and the index rebuilt. The receipt includes "neighbour hints": existing notes that may deserve an edge. | The LLM writes the content, code dedups and persists it |
+| `link A B <type> "why"` | Records a typed edge (entity / causal / temporal / semantic / supersedes); `supersedes` propagates an invalidation marker onto the older note. | The LLM judges the relation, code writes it |
+| `distill` | Lists the Sessions that are still raw evidence awaiting distillation. | Code detects, the LLM or a human distils |
+
+```bash
+$ python3 meta/memory_cli.py remember --title prefer-rg-for-search --folder Patterns \
+    --desc "Always use rg for file search" \
+    --text "Always use rg (ripgrep) for file search; remember the --hidden flag for dot-directories."
+[receipt] created → …/Patterns/prefer-rg-for-search.md
+wrote 1 new entry: …
+neighbour hints (may deserve an edge — judge for yourself):
+  - [[cli-toolkit-environment]] — …
+index: rebuilt
+```
+
+## Session hooks (mnemon's lifecycle, reordered by token cost)
+
+| Stage | Event | What happens |
+|---|---|---|
+| **Prime** | `SessionStart` | Injects the vault location, command usage and the resident preference list (`meta/resident-memory.md` — the file *is* the source of truth, so curating the resident set means editing that file) |
+| **Remind** | `UserPromptSubmit` | Injects the matched memories (≤ 4 notes) into the context |
+| **Nudge** | `UserPromptSubmit` (merged into Remind) | When your prompt states a preference, convention or decision, the agent is nudged to write it back this turn — **at prompt time rather than after the answer**, so no extra model call is spent |
+
+Any exception is silently swallowed. Every injection appends one line to `~/.cache/memory_vault_hook/hints.log`, so you can tune the thresholds later.
+
+## Standing on the shoulders of giants
+
+| Source | What we took | How we localized it |
+|---|---|---|
+| [ReMe](https://github.com/agentscope-ai/ReMe) | "Files are memory", the index is derived, the no-SKIP review discipline | ReMe needs its own service and workspace layout; here the vault *is* the Obsidian library |
+| [mnemon](https://github.com/mnemon-dev/mnemon) | The LLM-supervised / code-adjudicated split, three primitives, the Prime/Remind/Nudge lifecycle | Memory stays in Markdown instead of SQLite; Nudge moved from post-answer to prompt time |
+| [TencentDB Agent Memory](https://github.com/TencentCloud/TencentDB-Agent-Memory) | L0→L3 layered distillation, white-box provenance | A resident LLM pipeline → deterministic `distill` detection plus batched review distillation; provenance becomes a provenance edge |
+| [Graphiti](https://github.com/getzep/graphiti) | The "invalidate, don't delete" bi-temporal idea | The minimal subset only: `supersedes` propagation and downweighted recall with a replacement label; no point-in-time queries |
+| [Letta](https://github.com/letta-ai/letta) | Core memory blocks (a data-driven resident set), background curation | The resident list is one Markdown file; background curation becomes a scheduled review task |
+| [A-MEM](https://arxiv.org/abs/2502.12102) | New memories trigger neighbourhood reorganization | `remember` receipts carry neighbour hints; whether to actually create an edge is still up to the LLM or you |
+
+## Quick start
+
+Zero configuration: clone it and it runs (the vault root is the repository itself, with a fictional sample vault included).
+
+```bash
+git clone https://github.com/<you>/obsidian-agent-memory.git
+cd obsidian-agent-memory
+python3 meta/memory_cli.py recall "test query"
+python3 meta/memory_cli.py remember --title my-first-memory --folder Patterns \
+    --desc "My first memory" --text "A test memory long enough to be worth storing."
+python3 meta/rebuild_index.py            # rebuild Index.md
+python3 meta/tests/test_memory_engine.py # regression tests
+```
+
+**Bring your own vault**: open this directory in Obsidian (or copy `meta/` into an existing vault), then point the engine at it:
+
+```bash
+export MEMORY_VAULT_ROOT=/path/to/your/vault   # or edit DEFAULT_ROOTS in meta/memory_engine.py
+```
+
+**Register the session hooks** (ZCode shown; Claude Code is identical, in `~/.zcode/cli/config.json`):
+
+```json
+{ "hooks": { "enabled": true, "events": {
+  "SessionStart": [{ "hooks": [{ "type": "process", "command": "/usr/bin/env",
+    "args": ["python3", "<repo>/meta/memory_hook.py", "prime"], "timeoutMs": 4000 }] }],
+  "UserPromptSubmit": [{ "hooks": [{ "type": "process", "command": "/usr/bin/env",
+    "args": ["python3", "<repo>/meta/memory_hook.py", "remind"], "timeoutMs": 4000 }] }]
+} } }
+```
+
+**Register the MCP server** (any MCP client):
+
+```json
+{ "mcpServers": { "memory-vault": { "command": "uv",
+  "args": ["run", "--with", "mcp", "python", "<repo>/meta/memory_mcp.py"] } } }
+```
+
+## Tests
+
+29 regression checks. Every write runs against a temporary copy — your real vault is never touched. Assertions that depend on real corpus data (recall calibration, for instance) are **skipped automatically** in an open-source checkout that only ships samples; engine-behaviour tests (dedup, edge creation, invalidation propagation, layered distillation, path-escape protection) always run.
+
+## Known limits (when to move to something stronger)
+
+- Deduplication is literal (4-gram): the same fact phrased differently will not be detected — that needs semantic vectors.
+- Recall is lexical + graph: a fact buried deep in the body of a note and described with entirely different words can be missed.
+- Single-user only: no multi-tenant isolation, no ACLs, no team-wide provisioning (that is [TAM](https://github.com/TencentCloud/TencentDB-Agent-Memory)'s battlefield).
+
+**When to re-evaluate**: once your vault passes roughly 500 notes, or lexical recall visibly starts to fall short → add vector retrieval (Smart Connections / ReMe) or migrate to mnemon/ReMe. Files stay the source of truth either way — migrating is moving a directory.
+
+## License
+
+[MIT](LICENSE)
