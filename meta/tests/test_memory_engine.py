@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """记忆引擎回归测试:python3 meta/tests/test_memory_engine.py
 
-读操作打在真实记忆库上;写操作打在 vault 的临时副本上,不碰真库。
+核心回归使用固定样例;真实语料测试另作效果检查;写操作打在临时副本上,不碰真库。
 全程不起子进程:复制副本用 shutil,测命令行直接在进程内调 main()。
 
 依赖真实个人语料的断言(召回校准、真实笔记命中)仅在语料存在时运行;
@@ -12,6 +12,7 @@ import io
 import json
 import os
 import pathlib
+import shlex
 import shutil
 import sys
 import tempfile
@@ -57,6 +58,127 @@ def run_cli(argv):
     return code, out.getvalue()
 
 
+class RootTests(unittest.TestCase):
+    def test_defaults_use_the_checkout(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(e.root("vault"), META.parent)
+            self.assertEqual(e.root("study"), META.parent / "study")
+
+    def test_environment_overrides_both_stores(self):
+        with mock.patch.dict(os.environ, {
+            "MEMORY_VAULT_ROOT": str(META / "test-vault"),
+            "MEMORY_STUDY_ROOT": str(META / "test-study"),
+        }):
+            self.assertEqual(e.root("vault"), META / "test-vault")
+            self.assertEqual(e.root("study"), META / "test-study")
+
+
+class _FixtureMixin:
+    def setUp(self):
+        holder = tempfile.TemporaryDirectory(prefix="memory fixture.")
+        self.addCleanup(holder.cleanup)
+        self.fixture = pathlib.Path(holder.name)
+        patcher = mock.patch.dict(os.environ, {
+            "MEMORY_VAULT_ROOT": str(self.fixture / "vault"),
+            "MEMORY_STUDY_ROOT": str(self.fixture / "study"),
+        })
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def add_note(self, slug, description="", body="", folder="Entities", store="vault"):
+        path = e.root(store) / folder / (slug + ".md") if store == "vault" else e.root(store) / (slug + ".md")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("---\ntitle: %s\ndescription: %s\nfolder: %s\ncreated: 2026-11-27\n---\n\n%s\n" % (
+            slug, json.dumps(description, ensure_ascii=False), folder, body), encoding="utf-8")
+
+
+class FixedRecallTests(_FixtureMixin, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.add_note("obsidian-memory", "Obsidian vault memory; ReMe integration", "ReMe; Smart Connections.")
+        self.add_note("obsidian-overview", body="Obsidian overview.")
+        self.add_note("reme-notes", body="ReMe notes.", store="study")
+        for number in range(40):
+            terms = []
+            if number < 12:
+                terms.append("Obsidian")
+            if number < 6:
+                terms.append("ReMe")
+            if number < 5:
+                terms.append("Smart Connections")
+            self.add_note("background-%02d" % number, body=" ".join(terms))
+
+    def test_multiple_matching_terms_can_support_a_direct_hit(self):
+        result = e.recall("那这个reme我能在obsidian上迁移思想吗", "all")
+        self.assertIn("obsidian-memory", slugs(result, "直接命中"))
+
+    def test_singular_and_plural_queries_prefer_the_full_topic(self):
+        self.add_note("database-note", body="Database connection setup.")
+        for query in ("obsidian里面的smart connection都是些什么东西", "obsidian smart connections"):
+            with self.subTest(query=query):
+                result = e.recall(query, "all")
+                direct = slugs(result, "直接命中")
+                self.assertTrue(direct)
+                self.assertEqual(direct[0], "obsidian-memory")
+                self.assertNotIn("database-note", direct)
+                self.assertIn("connection", result["items"][0]["terms"])
+
+    def test_plural_query_can_match_a_singular_note(self):
+        self.add_note("network-connection", body="Network connection setup.")
+        result = e.recall("network connections", "vault")
+        self.assertEqual(slugs(result, "直接命中")[0], "network-connection")
+
+    def test_single_common_word_cannot_pass_by_repeated_evidence(self):
+        for number in range(10):
+            self.add_note("unrelated-%02d" % number)
+        self.assertEqual(e.recall("obsidian", "all")["items"], [])
+
+    def test_partial_word_does_not_count_as_another_matching_term(self):
+        self.assertEqual(e.recall("obsidian connect", "all")["items"], [])
+
+    def test_chit_chat_stays_silent(self):
+        for query in SILENT:
+            with self.subTest(query=query):
+                self.assertEqual(e.recall(query, "all")["items"], [])
+
+    def test_remind_keeps_both_topics(self):
+        output = io.StringIO()
+        prompt = json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": "sample-session",
+                             "cwd": str(self.fixture), "prompt": "那这个reme我能在obsidian上迁移思想吗"}, ensure_ascii=False)
+        with mock.patch.object(sys, "stdin", io.StringIO(prompt)), \
+                mock.patch.object(sys, "argv", ["memory_hook.py", "remind"]), \
+                mock.patch.object(memory_hook, "HINT_LOG", str(self.fixture / "hints.log")), \
+                contextlib.redirect_stdout(output):
+            memory_hook.main()
+        spec = json.loads(output.getvalue())["hookSpecificOutput"]
+        self.assertEqual(spec["hookEventName"], "UserPromptSubmit")
+        context = spec["additionalContext"]
+        self.assertIn("[[obsidian-memory]]", context)
+        self.assertIn("[[reme-notes]]", context)
+
+
+class CodexHookTests(_FixtureMixin, unittest.TestCase):
+    def test_session_start_returns_paths_usable_from_another_project(self):
+        self.add_note("sample-memory", "Sample memory")
+        output = io.StringIO()
+        payload = json.dumps({"hook_event_name": "SessionStart", "session_id": "sample-session",
+                              "cwd": str(self.fixture / "other-project"), "source": "startup"})
+        with mock.patch.object(sys, "stdin", io.StringIO(payload)), \
+                mock.patch.object(sys, "argv", ["memory_hook.py", "prime"]), \
+                contextlib.redirect_stdout(output):
+            memory_hook.main()
+        spec = json.loads(output.getvalue())["hookSpecificOutput"]
+        self.assertEqual(spec["hookEventName"], "SessionStart")
+        context = spec["additionalContext"]
+        self.assertIn(str(e.root("vault") / "AGENTS.md"), context)
+        self.assertIn(str(e.root("vault") / "Index.md"), context)
+        recall_line = next(line for line in context.splitlines() if line.startswith("  recall   "))
+        command = shlex.split(recall_line[len("  recall   "):], comments=True)
+        self.assertEqual(command, ["env", "MEMORY_VAULT_ROOT=" + str(e.root("vault")),
+                                  "MEMORY_STUDY_ROOT=" + str(e.root("study")),
+                                  "python3", str(META / "memory_cli.py"), "recall", "<问题或关键词>"])
+
+
 @needs_real_corpus
 class RecallTests(unittest.TestCase):
     def test_expected_notes_are_hit_directly(self):
@@ -91,14 +213,24 @@ class RecallTests(unittest.TestCase):
                 os.environ["MEMORY_VAULT_ROOT"] = old
 
 
-@needs_real_corpus
-class GraphTests(unittest.TestCase):
+class GraphTests(_FixtureMixin, unittest.TestCase):
     def test_wikilinks_are_entity_edges_and_sessions_add_temporal(self):
-        _, adj = e.build_graph(e.notes("vault"))
-        edges = [(a, b, t) for a, d in adj.items() for b, (t, _, _) in d.items()]
-        self.assertGreater(len(edges), 100, "现有 wikilink 应构成相当数量的边")
-        self.assertGreater(sum(1 for _, _, t in edges if t == "temporal"), 10, "带日期的 Sessions 笔记应贡献 temporal 边")
-        self.assertEqual({t for _, _, t in edges}, {"entity", "temporal"})
+        self.add_note("target-note")
+        self.add_note("plain-note", body="[[target-note]]")
+        self.add_note("dated-session", body="[[target-note]]", folder="Sessions")
+        for edge_type in ("causal", "semantic", "supersedes"):
+            self.add_note(edge_type + "-note")
+            e.link(edge_type + "-note", "target-note", edge_type, "固定样例关系")
+        _, adjacent = e.build_graph(e.notes("vault"))
+        edges = {(source[1], target[1], edge[0])
+                 for source, outgoing in adjacent.items() for target, edge in outgoing.items()}
+        self.assertEqual(edges, {
+            ("plain-note", "target-note", "entity"),
+            ("dated-session", "target-note", "temporal"),
+            ("causal-note", "target-note", "causal"),
+            ("semantic-note", "target-note", "semantic"),
+            ("supersedes-note", "target-note", "supersedes"),
+        })
 
 
 class _CopyMixin:

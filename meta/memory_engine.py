@@ -11,7 +11,7 @@ semantic 语义相似 / supersedes 替代。正文里的普通 [[wikilink]] 一�
 Sessions/ 笔记里的链接另派生为 temporal 边(带日期)。
 
 只用标准库,兼容 Python 3.9(ZCode 钩子用系统自带解释器)。
-库根目录可用环境变量 MEMORY_VAULT_ROOT / MEMORY_STUDY_ROOT 覆盖(测试用)。
+库根目录可用环境变量 MEMORY_VAULT_ROOT / MEMORY_STUDY_ROOT 覆盖。
 """
 from __future__ import annotations
 
@@ -29,10 +29,8 @@ from collections import Counter
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from rebuild_index import parse_kv, split_frontmatter  # noqa: E402  解析只留一份实现
 
-DEFAULT_ROOTS = {
-    "vault": "/Volumes/personal/AI记忆",
-    "study": "/Volumes/data/zcoede_cache/学习",
-}
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+DEFAULT_ROOTS = {"vault": REPO_ROOT, "study": REPO_ROOT / "study"}
 FOLDERS = {  # 文件夹 → (中文类型, 用作 tag)
     "Entities": "语义记忆",
     "Patterns": "程序记忆",
@@ -59,15 +57,7 @@ def root(store):
     if store not in DEFAULT_ROOTS:
         raise ValueError("未知记忆库: %s(可选 vault / study)" % store)
     env = "MEMORY_VAULT_ROOT" if store == "vault" else "MEMORY_STUDY_ROOT"
-    p = os.environ.get(env)
-    if p:
-        return pathlib.Path(p)
-    default = pathlib.Path(DEFAULT_ROOTS[store])
-    if default.is_dir():
-        return default
-    # 开源部署的回退:引擎住在 <库根>/meta/ 下,clone 下来即可直接用(无需配置)
-    repo = pathlib.Path(__file__).resolve().parent.parent
-    return repo if store == "vault" else repo / "study"
+    return pathlib.Path(os.environ.get(env) or DEFAULT_ROOTS[store])
 
 
 def stores_of(store):
@@ -268,11 +258,17 @@ def _cjk_of(s):
     return "".join(re.findall(r"[\u4e00-\u9fff]+", s)).replace("的", "")  # "的"是纯功能字,带着它匹配会把"的优点"当成短语
 
 
+def _ascii_token(word):
+    """合并普通英文词尾的复数 s;保留短词及 analysis/status/class 等词尾。"""
+    word = word.lower()
+    return word[:-1] if len(word) > 4 and word.endswith("s") and not word.endswith(("ss", "us", "is")) else word
+
+
 def tokenize(q):
     """拉丁词(≥2 字符)+ 去掉功能词后的中文 + 其 3-gram。中文不分词,用短语匹配和 n-gram 兜住。"""
     words = []
     for t in re.findall(r"[A-Za-z][A-Za-z0-9]+", q):
-        t = t.lower()
+        t = _ascii_token(t)
         if len(t) >= 2 and t not in STOP_ASCII and t not in words:
             words.append(t)
     cjk = _cjk_of(q)
@@ -308,12 +304,13 @@ def _lexical(ns, tok):
     def idf(df):
         return min(4.0, 0.8 + 1.6 * math.log10(n_notes / max(1, df)))
 
-    stoks = [set(re.split(r"[^a-z0-9]+", n.slug.lower())) for n in ns]
+    stoks = [{_ascii_token(token) for token in re.split(r"[^a-z0-9]+", n.slug.lower())} for n in ns]
     metas = [(n.slug + " " + n.description).lower() for n in ns]
     lows = [n.lower() for n in ns]
     w_slug, w_body, df_body, pat = {}, {}, {}, {}
     for t in list(words):
-        pat[t] = re.compile(r"(?<![a-z0-9])" + re.escape(t) + r"(?![a-z0-9])")
+        plural = "s?" if _ascii_token(t + "s") == t else ""
+        pat[t] = re.compile(r"(?<![a-z0-9])" + re.escape(t) + plural + r"(?![a-z0-9])")
         df_body[t] = sum(1 for l in lows if pat[t].search(l))
         if len(t) == 2 and df_body[t] > 8:
             words.remove(t)  # 两个字母的词(pr、ok、rg)常见的话没有区分度;留下也只能靠标题命中
@@ -329,7 +326,8 @@ def _lexical(ns, tok):
         slug, desc = n.slug.lower(), n.description.lower()
         ev, terms = [], []  # ev = (权重, 说明);terms = 这篇笔记命中的查询词
         for t in words:
-            if t in s or t in slug or t in desc or (t in low and pat[t].search(low)):
+            body_hit = pat[t].search(low)
+            if t in s or t in slug or t in desc or body_hit:
                 terms.append(t)
             if t in s:
                 ev.append((w_slug[t], "标题含 %s" % t))
@@ -337,7 +335,7 @@ def _lexical(ns, tok):
                 ev.append((w_slug[t] * 0.75, "标题含 %s" % t))
             elif t in desc:
                 ev.append((2.0, "摘要含 %s" % t))
-            if t in low and pat[t].search(low):
+            if body_hit:
                 ev.append((w_body[t], "正文含 %s(仅 %d 篇提到)" % (t, df_body[t])))
         for p in _phrases(q_cjk, _cjk_of(meta)):
             df = sum(1 for m in metas if p in m)
@@ -354,18 +352,19 @@ def _lexical(ns, tok):
 
 def recall(query, store="all", limit=6, min_score=3.5, hops=2, decay=0.6, expand_seeds=4):
     """图遍历 + 词面匹配,两份排名用 RRF 融合。过不了门槛的不算种子。
-    通过条件:总分 ≥ min_score,且至少有一条有分量的证据(权重 ≥ 2.5:罕见的词、
-    或只出现在三四篇笔记里的词)。只靠到处都有的词堆分,说明不了这篇笔记和问题有关。"""
+    通过条件:总分 ≥ min_score,且有一条强证据(权重 ≥ 2.5),或命中多个查询词并有
+    一条中等证据(权重 ≥ 2)。多个话题可以共同支持相关性,单个泛词仍不能靠堆分过关。"""
     ns = notes(store)
     empty = {"query": query, "items": [], "seeds": 0, "weak": []}
     if not ns or not query.strip():
         return empty
     lex = _lexical(ns, tokenize(query))
 
-    def passes(score, ev):
-        return score >= min_score and ev[0][0] >= 2.5
+    def passes(score, ev, terms):
+        supported = ev[0][0] >= 2.5 or (len(terms) >= 2 and ev[0][0] >= 2.0)
+        return score >= min_score and supported
 
-    seeds = {k: v for k, v in lex.items() if passes(v[0], v[1])}
+    seeds = {k: v for k, v in lex.items() if passes(*v)}
     out = dict(empty)
     if not seeds:
         out["weak"] = [

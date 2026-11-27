@@ -117,10 +117,12 @@ python3 meta/tests/test_memory_engine.py # regression tests
 **Bring your own vault**: open this directory in Obsidian (or copy `meta/` into an existing vault), then point the engine at it:
 
 ```bash
-export MEMORY_VAULT_ROOT=/path/to/your/vault   # or edit DEFAULT_ROOTS in meta/memory_engine.py
+export MEMORY_VAULT_ROOT=/path/to/your/vault
 ```
 
-**Register the session hooks** (ZCode shown; Claude Code is identical, in `~/.zcode/cli/config.json`):
+**Codex integration**: local CLI and desktop sessions support AGENTS, MCP, and session hooks. See the [Codex setup guide (Chinese)](docs/codex.md), with copyable [TOML](docs/codex/config.toml.example) and [hooks.json](docs/codex/hooks.json.example) examples.
+
+**Register the session hooks** (the following is ZCode's `~/.zcode/cli/config.json` format; use the dedicated examples above for Codex):
 
 ```json
 { "hooks": { "enabled": true, "events": {
@@ -140,7 +142,7 @@ export MEMORY_VAULT_ROOT=/path/to/your/vault   # or edit DEFAULT_ROOTS in meta/m
 
 ## Tests
 
-29 regression checks. Every write runs against a temporary copy — your real vault is never touched. Assertions that depend on real corpus data (recall calibration, for instance) are **skipped automatically** in an open-source checkout that only ships samples; engine-behaviour tests (dedup, edge creation, invalidation propagation, layered distillation, path-escape protection) always run.
+39 regression checks. Fixed fixtures cover multi-term recall, English singular/plural matching, five relation types, and the Codex hook protocol. Writes run against temporary fixtures or copies. Real-corpus calibration checks are **skipped automatically** in a sample-only checkout (16 pass, 23 skip).
 
 ## Known limits (when to move to something stronger)
 

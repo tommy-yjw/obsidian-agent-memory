@@ -4,7 +4,7 @@ description: 记忆库总索引——每条记忆一行摘要,agent 开工时先
 tags:
   - meta
   - 索引
-updated: 2026-11-23
+updated: 2026-11-27
 ---
 
 # 记忆库总索引
