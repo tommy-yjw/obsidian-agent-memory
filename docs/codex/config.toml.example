@@ -1,0 +1,9 @@
+# Merge into ~/.codex/config.toml; replace every /absolute/path/... value.
+[mcp_servers.memory-vault]
+command = "uv"
+args = ["run", "--python", "3.12", "--with", "mcp", "python", "/absolute/path/obsidian-agent-memory/meta/memory_mcp.py"]
+startup_timeout_sec = 60
+
+[mcp_servers.memory-vault.env]
+MEMORY_VAULT_ROOT = "/absolute/path/obsidian-agent-memory"
+MEMORY_STUDY_ROOT = "/absolute/path/obsidian-agent-memory/study"

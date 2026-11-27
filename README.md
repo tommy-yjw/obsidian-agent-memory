@@ -116,10 +116,12 @@ python3 meta/tests/test_memory_engine.py # 回归测试
 **接入你自己的库**:用 Obsidian 打开本目录(或把 `meta/` 拷进现有 vault);让引擎指向它:
 
 ```bash
-export MEMORY_VAULT_ROOT=/path/to/your/vault   # 或直接改 meta/memory_engine.py 的 DEFAULT_ROOTS
+export MEMORY_VAULT_ROOT=/path/to/your/vault
 ```
 
-**注册会话钩子**(以 ZCode 为例,`~/.zcode/cli/config.json`;Claude Code 同理):
+**Codex 接入**:已支持本地 CLI / 桌面端的 AGENTS、MCP 和会话钩子。按 [Codex 接入指南](docs/codex.md)配置,内附可复制的 TOML / hooks.json 示例。
+
+**注册会话钩子**(以下为 ZCode 的 `~/.zcode/cli/config.json` 格式;Codex 使用上面的专用示例):
 
 ```json
 { "hooks": { "enabled": true, "events": {
@@ -139,7 +141,7 @@ export MEMORY_VAULT_ROOT=/path/to/your/vault   # 或直接改 meta/memory_engine
 
 ## 测试
 
-29 项回归:写操作全部打在临时副本上,不碰真库。依赖真实语料的断言(召回校准等)在只有样例的开源检出里**自动跳过**;引擎行为测试(去重、建边、失效联动、分层提炼、路径越界防护)永远运行。
+39 项回归:固定样例覆盖多词召回、英文单复数、五类关系和 Codex 钩子协议;写操作打在临时样例或副本上,不碰真库。依赖真实语料的效果校准在开源检出里**自动跳过**(样例库中 16 项通过、23 项跳过)。
 
 ## 已知边界(何时该换更强的方案)
 

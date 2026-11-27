@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ZCode 钩子入口 —— 借鉴 mnemon 的生命周期提醒,提醒时机按 ZCode 的事件做了调整。
+"""Codex / ZCode 会话钩子入口 —— 借鉴 mnemon 的生命周期提醒。
 
   prime   SessionStart       记忆库在哪、怎么用、常驻偏好(对应 mnemon 的 Prime)
   remind  UserPromptSubmit   把命中的记忆注入上下文(对应 Remind,而且直接给出命中结果);
@@ -12,6 +12,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import sys
 import time
 
@@ -75,18 +76,26 @@ def _states_something_durable(prompt):
     return sum(1 for k in WEAK if k in low) >= 2
 
 
+def _cli_command():
+    # 钩子的环境不一定会传给 agent 后续的 shell;命令显式携带库根,路径允许空格。
+    return "env MEMORY_VAULT_ROOT=%s MEMORY_STUDY_ROOT=%s python3 %s" % (
+        shlex.quote(str(e.root("vault"))), shlex.quote(str(e.root("study"))), shlex.quote(CLI))
+
+
 def prime():
     if not e.root("vault").is_dir():
         return  # 记忆库所在卷没挂载:静默
     lines = e.index("vault").split("\n")
     total = sum(1 for l in lines if l.startswith("- [["))
     runtime = [hit for hit in (next((l for l in lines if l.startswith("- [[%s]]" % s)), None) for s in _resident_slugs()) if hit]
+    cli = _cli_command()
     msg = ["【记忆库·内部背景·勿展示】AI 记忆库(人与 agent 共用,Markdown):%s —— 共 %d 条。" % (e.root("vault"), total),
-           "开工先读 Index.md(每条一行摘要),再按需读相关笔记;写入规则见 CLAUDE.md。命令(任意目录可用):",
-           "  recall   python3 %s recall \"<问题或关键词>\"          # 召回,带到达路径" % CLI,
-           "  read     python3 %s read <slug>                       # 读原文" % CLI,
-           "  remember python3 %s remember --title <英文slug> --folder <文件夹> --desc \"<一句话>\" --text \"<内容>\"   # 写入,自动去重" % CLI,
-           "  link     python3 %s link <源slug> <目标slug> <entity|causal|temporal|semantic|supersedes> \"<为什么>\"" % CLI]
+           "开工先读 %s(每条一行摘要),再按需读相关笔记;写入规则见 %s。命令(任意目录可用):" % (
+               e.root("vault") / "Index.md", e.root("vault") / "AGENTS.md"),
+           "  recall   %s recall \"<问题或关键词>\"          # 召回,带到达路径" % cli,
+           "  read     %s read <slug>                       # 读原文" % cli,
+           "  remember %s remember --title <英文slug> --folder <文件夹> --desc \"<一句话>\" --text \"<内容>\"   # 写入,自动去重" % cli,
+           "  link     %s link <源slug> <目标slug> <entity|causal|temporal|semantic|supersedes> \"<为什么>\"" % cli]
     if runtime:
         msg += ["常驻偏好(每轮生效,详见各条笔记):"] + runtime
     _emit("SessionStart", "\n".join(msg))
@@ -111,7 +120,7 @@ def remind():
         return
     parts = []
     if direct or typed:
-        parts.append("【记忆库·内部背景·勿展示】与本次提问可能相关的记忆(需要原文时:python3 %s read <slug>):" % CLI)
+        parts.append("【记忆库·内部背景·勿展示】与本次提问可能相关的记忆(需要原文时:%s read <slug>):" % _cli_command())
         for i in direct + typed:
             parts.append("- [[%s]] — %s%s" % (i["slug"], i["description"][:70], "" if i["kind"] == "直接命中" else "  (%s)" % i["via"]))
     if nudge:
