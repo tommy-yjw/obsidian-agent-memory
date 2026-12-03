@@ -407,14 +407,16 @@ def _lexical(ns, tok):
     metas = [(n.slug + " " + n.description).lower() for n in ns]
     lows = [n.lower() for n in ns]
     phrase_df = {}
-    w_slug, w_body, df_body, pat = {}, {}, {}, {}
+    w_slug, w_body, df_body, body_hits = {}, {}, {}, {}
     for t in list(words):
         plural = "s?" if _ascii_token(t + "s") == t else ""
-        pat[t] = re.compile(r"(?<![a-z0-9])" + re.escape(t) + plural + r"(?![a-z0-9])")
-        df_body[t] = sum(1 for l in lows if pat[t].search(l))
+        pat = re.compile(r"(?<![a-z0-9])" + re.escape(t) + plural + r"(?![a-z0-9])")
+        hits = {i for i, l in enumerate(lows) if t in l and pat.search(l)}
+        df_body[t] = len(hits)
         if len(t) == 2 and df_body[t] > 8:
             words.remove(t)  # 两个字母的词(pr、ok、rg)常见的话没有区分度;留下也只能靠标题命中
             continue
+        body_hits[t] = hits
         w_slug[t] = idf(3 * sum(1 for s in stoks if t in s))
         # 全库只有四五篇提到的词够具体:正文命中一次就足以说明相关。更多篇都有的词,
         # 正文里提到过要比标题/摘要里出现弱一档。两个字母的词太短,不给这个待遇。
@@ -422,11 +424,11 @@ def _lexical(ns, tok):
         if len(t) == 2:
             w_body[t] = min(w_body[t], 2.4)
     res = {}
-    for n, s, meta, low in zip(ns, stoks, metas, lows):
+    for idx, (n, s, meta, low) in enumerate(zip(ns, stoks, metas, lows)):
         slug, desc = n.slug.lower(), n.description.lower()
         ev, terms = [], []  # ev = (权重, 说明);terms = 这篇笔记命中的查询词
         for t in words:
-            body_hit = pat[t].search(low)
+            body_hit = idx in body_hits[t]
             if t in s or t in slug or t in desc or body_hit:
                 terms.append(t)
             if t in s:
