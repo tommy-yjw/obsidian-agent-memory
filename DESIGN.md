@@ -24,6 +24,7 @@ TAM 用异步 LLM 管线逐会话做 L0→L3 蒸馏,效果最好,但每轮烧 to
 - **提炼完成标记**:溯源边(`Entities → Sessions`,note="提炼自该记录")建立即自动移出清单——溯源与状态是同一件事,不做旁路日志
 - **失效检测**(`superseded()`):读 frontmatter 一个字段,零成本
 - **近邻发现**(remember 回执):复用 recall 的词面+图融合,零额外基建
+- **L0/L1 渐进概览**(`read --level L0|L1` 与 `overview`):借鉴 OpenViking 的 `.abstract.md` / `.overview.md` 三层加载,但不养异步 LLM 边车队列(省 token 且永不与正文漂移),按需直接从 frontmatter、带行号标题目录和图度数确定性算出
 
 共同模式:**代码负责"找出候选",LLM 只负责"判断内容"**——这是 mnemon"LLM-supervised"立场在新处的应用。
 
@@ -63,18 +64,20 @@ TAM 用异步 LLM 管线逐会话做 L0→L3 蒸馏,效果最好,但每轮烧 to
 - upstream 指向同卷裸仓库(`git push` 即全量备份),自动 push 关闭
 - 引擎代码与笔记同库同生命周期:改引擎 = 一次 commit,可回滚
 
-## 9. 与六家的完整对照
+## 9. 与七家的完整对照
 
-| 维度 | Mem0 | Letta | mnemon | ReMe | TAM | **本项目** |
-|---|---|---|---|---|---|---|
-| 存储 | 数据库 | 数据库 | SQLite | Markdown+服务 | SQLite+服务 | **纯 Markdown(Obsidian)** |
-| 模式 | LLM 内嵌 | LLM 内嵌 | LLM 监督引擎 | 文件原生+服务 | LLM 内嵌+服务 | **文件注入+引擎自动化** |
-| 常驻服务 | 需要 | 需要 | 单二进制 | 需要 | 四服务 | **零** |
-| 人可直接读改 | ✗ | ✗ | ✗ | ✓ | 面板 | **✓(Obsidian)** |
-| 写入去重 | 单遍 ADD | — | ✓ | — | ✓ | ✓(4-gram 字面级) |
-| 分层提炼 | — | sleep-time | — | daily→digest | L0→L3 | **distill 检测+回顾批次** |
-| 失效语义 | ADD-only 积累 | — | 衰减/回收 | — | — | **supersedes 联动+召回降权** |
-| 主动性提醒 | — | — | Stop 时 | proactive_read | — | **提问时(省一轮)** |
+| 维度 | Mem0 | Letta | mnemon | ReMe | TAM | OpenViking | **本项目** |
+|---|---|---|---|---|---|---|---|
+| 存储 | 数据库 | 数据库 | SQLite | Markdown+服务 | SQLite+服务 | 虚拟文件系统(AGFS) | **纯 Markdown(Obsidian)** |
+| 模式 | LLM 内嵌 | LLM 内嵌 | LLM 监督引擎 | 文件原生+服务 | LLM 内嵌+服务 | 上下文库+异步提取 | **文件注入+引擎自动化** |
+| 常驻服务 | 需要 | 需要 | 单二进制 | 需要 | 四服务 | 需要 | **零** |
+| 人可直接读改 | ✗ | ✗ | ✗ | ✓ | 面板 | 需经服务端 | **✓(Obsidian)** |
+| 渐进加载(L0/L1/L2) | — | — | — | — | — | 异步 LLM 边车 | **确定性按需 overview + read --level** |
+| 检索可观测性 | ✗ | ✗ | 路径 | ✗ | 溯源日志 | 目录递归轨迹 | **依据+到达路径+白盒 trace** |
+| 写入去重 | 单遍 ADD | — | ✓ | — | ✓ | 弱(易攒碎片) | ✓(4-gram 字面级) |
+| 分层提炼 | — | sleep-time | — | daily→digest | L0→L3 | 异步 commit | **distill 检测+回顾批次** |
+| 失效语义 | ADD-only 积累 | — | 衰减/回收 | — | — | 覆盖/演进 | **supersedes 联动+召回降权** |
+| 主动性提醒 | — | — | Stop 时 | proactive_read | — | — | **提问时(省一轮)** |
 
 ## 10. 诚实的失败清单(防未来重蹈)
 

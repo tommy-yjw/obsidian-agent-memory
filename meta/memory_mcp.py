@@ -6,8 +6,9 @@
 
 工具:
     memory_search(query, store, limit)                     rg 检索:文件:行号 + 命中行
-    memory_read(path, start_line, end_line, store)         行号级读取(默认 1-200 行,上限 400)
-    memory_recall(query, store, limit)                     图遍历 + 词面匹配的召回,带到达路径
+    memory_read(path, start_line, end_line, store, level)  分层读取(L0 摘要 / L1 概览 / L2 正文按行)
+    memory_overview(target, store)                         L1 目录/笔记结构概览(零 LLM 确定性生成)
+    memory_recall(query, store, limit, folder, trace)      图遍历 + 词面匹配召回(支持目录限定与检索轨迹)
     memory_remember(title, folder, description, text, …)   写一条记忆:已知的事实自动跳过,只写新的
     memory_link(src, dst, edge_type, note)                 记一条带类型的边
     memory_distill(store)                                  待提炼清单(Sessions 原始证据)
@@ -44,18 +45,30 @@ def memory_search(query: str, store: str = "all", limit: int = 10) -> str:
 
 
 @mcp.tool()
-def memory_read(path: str, start_line: int = 1, end_line: int = 200, store: str = "vault") -> str:
-    """按行号范围读取一篇笔记(默认 1-200 行,单次上限 400 行)。path 可为绝对路径、库内相对路径或 slug。"""
+def memory_read(path: str, start_line: int = 1, end_line: int = 200, store: str = "vault", level: str = "L2") -> str:
+    """分层读取一篇笔记。level: L0(一句话摘要)/L1(结构目录+要点+关联关系)/L2(按行读正文,默认 1-200 行,上限 400 行)。path 可为绝对路径、库内相对路径或 slug。"""
     try:
-        return e.read(path, start_line, end_line, store)
+        return e.read(path, start_line, end_line, store, level=level)
     except ValueError as ex:
         return "error: %s" % ex
 
 
 @mcp.tool()
-def memory_recall(query: str, store: str = "all", limit: int = 6) -> str:
-    """按问题召回相关记忆:词面匹配打分,再沿笔记间的链接扩散;给出每篇的依据和到达路径。回答涉及用户偏好、项目事实、过往决定、踩坑经验之前先调用。"""
-    return e.format_recall(e.recall(query, store, limit))
+def memory_overview(target: str = "", store: str = "vault") -> str:
+    """按需生成的 L1 目录或笔记结构概览(零 LLM 确定性计算)。target 留空看全库五目录概览;填目录名(Entities/Patterns/Mistakes/Decisions/Sessions/study)看单目录概览;填 slug 看单篇 L1 概览。"""
+    try:
+        return e.format_overview(e.overview(target, store=store))
+    except ValueError as ex:
+        return "error: %s" % ex
+
+
+@mcp.tool()
+def memory_recall(query: str, store: str = "all", limit: int = 6, folder: str = "", trace: bool = False) -> str:
+    """按问题召回相关记忆:词面匹配打分,再沿笔记间的链接扩散;支持 folder 限定目录(如 Mistakes 或 Patterns,Mistakes),trace=True 输出白盒检索轨迹。回答涉及用户偏好、项目事实、过往决定、踩坑经验之前先调用。"""
+    try:
+        return e.format_recall(e.recall(query, store, limit, folder=folder or None), show_trace=trace)
+    except ValueError as ex:
+        return "error: %s" % ex
 
 
 @mcp.tool()
