@@ -523,5 +523,138 @@ class HookTests(unittest.TestCase):
                     os.environ[key] = val
 
 
+class ProgressiveReadTests(_FixtureMixin, unittest.TestCase):
+    """OpenViking L0/L1/L2 渐进加载:确定性按需生成摘要与结构目录,零 LLM 成本。"""
+
+    def setUp(self):
+        super().setUp()
+        self.add_note(
+            "gateway-design",
+            "API 网关限流与熔断设计",
+            "# 网关设计\n\n## 1. 限流策略\n\n令牌桶按租户隔离。\n\n```bash\n# 代码块里的注释不是标题\necho ok\n```\n\n## 2. 熔断回退\n\n超时 800ms 触发降级。\n",
+            folder="Entities",
+        )
+        self.add_note("gateway-legacy", "旧网关方案", "旧版单机限流方案。", folder="Entities")
+        self.add_note("gateway-pitfall", "网关重试放大坑", "引用 [[gateway-design]] 的超时配置。", folder="Mistakes")
+        e.link("gateway-design", "gateway-legacy", "supersedes", "新版多租户网关替代旧版")
+
+    def test_l0_returns_compact_metadata_and_superseded_badge(self):
+        out = e.read("gateway-legacy", store="vault", level="L0")
+        self.assertIn("# [L0] gateway-legacy (Entities | vault)", out)
+        self.assertIn("旧网关方案", out)
+        self.assertIn("superseded", out)
+        self.assertIn("[[gateway-design]]", out)
+        self.assertNotIn("## 结构目录", out)
+
+    def test_l1_returns_headings_with_line_numbers_skips_code_fence_and_lists_edges(self):
+        out = e.read("gateway-design", store="vault", level="L1")
+        self.assertIn("# [L1] gateway-design", out)
+        self.assertIn("## 结构目录", out)
+        self.assertIn("## 1. 限流策略", out)
+        self.assertIn("## 2. 熔断回退", out)
+        self.assertNotIn("代码块里的注释不是标题", out)
+        self.assertIn("出边 —supersedes→ [[gateway-legacy]]", out)
+        self.assertIn("入边 ←entity— [[gateway-pitfall]]", out)
+        self.assertIn("read --level L2", out)
+
+    def test_l2_and_invalid_level_behave_as_expected(self):
+        l2 = e.read("gateway-design", start_line=1, end_line=20, store="vault", level="L2")
+        self.assertIn("令牌桶按租户隔离。", l2)
+        with self.assertRaises(ValueError):
+            e.read("gateway-design", store="vault", level="L9")
+
+    def test_cli_read_supports_level_flag(self):
+        code, out = run_cli(["read", "gateway-design", "--level", "L1"])
+        self.assertEqual(code, 0, out)
+        self.assertIn("## 结构目录", out)
+
+
+class OverviewTests(_FixtureMixin, unittest.TestCase):
+    """目录语义容器 L1 概览:零边车文件、零漂移,按需汇总目录枢纽/标签/失效数。"""
+
+    def setUp(self):
+        super().setUp()
+        self.add_note("hub-service", "核心服务架构", "关联 [[service-pitfall]] 与 [[service-rule]]。", folder="Entities")
+        self.add_note("service-rule", "服务发布规范", "遵循 [[hub-service]] 约定。", folder="Patterns")
+        self.add_note("service-pitfall", "服务连接池泄漏", "踩坑记录。", folder="Mistakes")
+        self.add_note("old-service-rule", "旧发布规范", "旧做法。", folder="Patterns")
+        e.link("service-rule", "old-service-rule", "supersedes", "新规范替代旧规范")
+        self.add_note("deep-study-note", "一篇深读学习笔记", "正文内容。", store="study")
+
+    def test_vault_overview_summarizes_folders_and_hubs(self):
+        r = e.overview("", store="all")
+        self.assertEqual(r["kind"], "vault")
+        self.assertEqual(r["total"], 4)
+        by_folder = {c["folder"]: c for c in r["folders"]}
+        self.assertEqual(by_folder["Patterns"]["total"], 2)
+        self.assertEqual(by_folder["Patterns"]["superseded"], 1)
+        self.assertEqual(by_folder["Entities"]["hubs"][0]["slug"], "hub-service")
+        self.assertEqual(r["study"]["total"], 1)
+        text = e.format_overview(r)
+        self.assertIn("记忆库目录概览", text)
+        self.assertIn("[[hub-service]]", text)
+
+    def test_folder_overview_is_case_insensitive_and_lists_notes(self):
+        r = e.overview("patterns")
+        self.assertEqual(r["kind"], "folder")
+        self.assertEqual(r["folder"], "Patterns")
+        text = e.format_overview(r)
+        self.assertIn("[[service-rule]]", text)
+        self.assertIn("[[old-service-rule]] [superseded]", text)
+
+    def test_overview_delegates_note_slug_and_study_store(self):
+        note_r = e.overview("hub-service")
+        self.assertEqual(note_r["kind"], "note")
+        self.assertIn("# [L1] hub-service", e.format_overview(note_r))
+        study_r = e.overview("study")
+        self.assertEqual(study_r["kind"], "study")
+        self.assertIn("[[deep-study-note]]", e.format_overview(study_r))
+
+    def test_cli_overview_text_and_json(self):
+        code, out = run_cli(["overview", "Mistakes", "--json"])
+        self.assertEqual(code, 0, out)
+        data = json.loads(out)
+        self.assertEqual(data["folder"], "Mistakes")
+        self.assertEqual(data["total"], 1)
+
+
+class RecallTrajectoryAndScopeTests(_FixtureMixin, unittest.TestCase):
+    """目录限定检索 + 白盒检索轨迹(借鉴 OpenViking 路径收敛与可观测性)。"""
+
+    def setUp(self):
+        super().setUp()
+        self.add_note("quartz-architecture", "Quartzbench 调度架构说明", "Quartzbench 调度框架说明，关联 [[quartz-pitfall]]。", folder="Entities")
+        self.add_note("quartz-pitfall", "Quartzbench 重复触发踩坑", "Quartzbench 在集群时钟漂移时会重复触发。", folder="Mistakes")
+        self.add_note("quartz-legacy", "Quartzbench 旧版配置", "Quartzbench 旧版轮询配置。", folder="Patterns")
+        e.link("quartz-architecture", "quartz-legacy", "supersedes", "新版架构替代旧轮询")
+
+    def test_folder_scope_filters_results_and_rejects_invalid_folder(self):
+        scoped = e.recall("Quartzbench", store="vault", folder="Mistakes")
+        self.assertEqual(slugs(scoped), ["quartz-pitfall"])
+        self.assertEqual(scoped["trace"]["scope"], ["Mistakes"])
+        with self.assertRaises(ValueError):
+            e.recall("Quartzbench", store="vault", folder="NoSuchFolder")
+
+    def test_recall_trace_reports_funnel_folders_hops_and_demotions(self):
+        r = e.recall("Quartzbench", store="vault", limit=5)
+        tr = r["trace"]
+        self.assertEqual(tr["scanned"], 3)
+        self.assertGreaterEqual(tr["seeds"], 2)
+        self.assertTrue(tr["folders"])
+        self.assertEqual(tr["superseded_demoted"], 1)
+        self.assertGreaterEqual(len(tr["hops"]), 1)
+        formatted = e.format_recall(r, show_trace=True)
+        self.assertIn("检索轨迹:", formatted)
+        self.assertIn("目录分布:", formatted)
+        self.assertIn("失效降权: 1 篇", formatted)
+
+    def test_cli_recall_folder_and_trace_output(self):
+        code, out = run_cli(["recall", "Quartzbench", "--store", "vault", "--folder", "Mistakes", "--trace"])
+        self.assertEqual(code, 0, out)
+        self.assertIn("[[quartz-pitfall]]", out)
+        self.assertNotIn("[[quartz-architecture]]", out)
+        self.assertIn("检索轨迹:", out)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

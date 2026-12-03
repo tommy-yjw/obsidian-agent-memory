@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """记忆库命令行:任何有 shell 的 agent 都能用,只用系统自带的 python3。
 
-  recall   "<问题或关键词>"                      图遍历 + 词面匹配的召回(带到达路径)
+  recall   "<问题或关键词>"                      图遍历 + 词面匹配的召回(支持 --folder 与 --trace)
+  overview [目录或slug]                          L1 目录/笔记结构概览(零 LLM 确定性生成)
   search   "<正则>"                              rg 全文检索(文件:行号 + 命中行)
-  read     <路径或 slug>                         按行号读笔记(默认 1-200 行,单次上限 400)
+  read     <路径或 slug>                         分层读取笔记(--level L0|L1|L2,默认 L2 按行读)
   remember --title <英文slug> --folder <文件夹> --desc "<一句话>" --text "<内容>"
                                                 写一条记忆:已知的事实自动跳过,只写新的
   link     <源slug> <目标slug> <类型> "<说明>"     记一条带类型的边
@@ -60,6 +61,13 @@ def main(argv=None):
     p.add_argument("query")
     p.add_argument("--limit", type=int, default=6)
     p.add_argument("--store", default="all")
+    p.add_argument("--folder", default="", help="限定目录(如 Mistakes 或 Patterns,Mistakes)")
+    p.add_argument("--trace", action="store_true", help="输出可观测检索轨迹")
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("overview", help="L1 目录或单篇笔记结构概览")
+    p.add_argument("target", nargs="?", default="", help="留空看全库目录概览;可填目录名(如 Mistakes/study)或笔记 slug")
+    p.add_argument("--store", default="vault")
     p.add_argument("--json", action="store_true")
 
     p = sub.add_parser("search", help="rg 全文检索")
@@ -67,10 +75,11 @@ def main(argv=None):
     p.add_argument("--limit", type=int, default=10)
     p.add_argument("--store", default="all")
 
-    p = sub.add_parser("read", help="按行号读笔记")
+    p = sub.add_parser("read", help="分层读取笔记(L0 摘要 / L1 结构概览 / L2 正文按行)")
     p.add_argument("path")
     p.add_argument("--start", type=int, default=1)
     p.add_argument("--end", type=int, default=200)
+    p.add_argument("--level", default="L2", help="L0(摘要) / L1(结构概览) / L2(正文,默认)")
     p.add_argument("--store", default="vault")
 
     p = sub.add_parser("remember", help="写一条记忆(自动去重)")
@@ -104,12 +113,15 @@ def main(argv=None):
     args = ap.parse_args(argv)
     try:
         if args.cmd == "recall":
-            r = e.recall(args.query, store=args.store, limit=args.limit)
-            print(json.dumps(r, ensure_ascii=False, indent=1) if args.json else e.format_recall(r))
+            r = e.recall(args.query, store=args.store, limit=args.limit, folder=args.folder or None)
+            print(json.dumps(r, ensure_ascii=False, indent=1) if args.json else e.format_recall(r, show_trace=args.trace))
+        elif args.cmd == "overview":
+            r = e.overview(args.target, store=args.store)
+            print(json.dumps(r, ensure_ascii=False, indent=1) if args.json else e.format_overview(r))
         elif args.cmd == "search":
             print(e.search(args.query, store=args.store, limit=args.limit))
         elif args.cmd == "read":
-            print(e.read(args.path, start_line=args.start, end_line=args.end, store=args.store))
+            print(e.read(args.path, start_line=args.start, end_line=args.end, store=args.store, level=args.level))
         elif args.cmd == "remember":
             text = args.text if args.text is not None else sys.stdin.read()
             r = e.remember(text, title=args.title, description=args.desc, folder=args.folder, source=args.source,

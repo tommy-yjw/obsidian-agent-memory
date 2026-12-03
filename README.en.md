@@ -14,11 +14,11 @@ Markdown files are the single source of truth. A dependency-free Python engine e
 
 **No daemon, no API key, no third-party dependencies** — your memory stays a plain note you can read, edit, back up and migrate.
 
-Every trade-off is recorded in [DESIGN.md](DESIGN.md). The methodology draws on six projects — ReMe, TencentDB Agent Memory, mnemon, Graphiti, Letta and A-MEM (see [Standing on the shoulders of giants](#standing-on-the-shoulders-of-giants)) — but the implementation is independent: roughly 1,200 lines of Python.
+Every trade-off is recorded in [DESIGN.md](DESIGN.md). The methodology draws on seven projects — ReMe, TencentDB Agent Memory, mnemon, Graphiti, Letta, A-MEM and OpenViking (see [Standing on the shoulders of giants](#standing-on-the-shoulders-of-giants)) — but the implementation is independent: roughly 1,500 lines of Python.
 
 ## Why
 
-Agents forget everything between sessions. Existing approaches fall into roughly four patterns (a full comparison lives in [DESIGN.md](DESIGN.md#9-与六家的完整对照)):
+Agents forget everything between sessions. Existing approaches fall into roughly four patterns (a full comparison lives in [DESIGN.md](DESIGN.md#9-与七家的完整对照)):
 
 | Pattern | Examples | Where memory lives | Who curates it |
 |---|---|---|---|
@@ -63,7 +63,8 @@ This project takes a different position:
 
 | Primitive | What it does | Who decides |
 |---|---|---|
-| `recall "question"` | Scores by lexical match (rarity-weighted), expands two hops along typed edges, then fuses the results with RRF. Every hit carries its evidence, matched terms and arrival path; invalidated notes are downweighted and labelled with their replacement. | Code scores, the agent decides what to use |
+| `recall "question"` | Scores by lexical match (rarity-weighted), expands two hops along typed edges, then fuses the results with RRF. Every hit carries its evidence, matched terms and arrival path; supports `--folder` directory scoping and `--trace` white-box retrieval trajectory; invalidated notes are downweighted and labelled with their replacement. | Code scores, the agent decides what to use |
+| `overview [folder\|slug]` | Deterministically builds an L1 directory semantic-container overview (counts, invalidated count, top tags, hub nodes, recent notes) or a single-note L1 structural outline; paired with `read --level L0\|L1\|L2` for progressive loading with zero LLM cost and zero sidecar drift. | Code summarizes structure, agent drills into L2 on demand |
 | `remember --title --folder --desc --text` | Sentence-level 4-gram dedup — known facts are skipped and their source reported. New facts are appended to the owning note or a new note is created; frontmatter is backfilled and the index rebuilt. The receipt includes "neighbour hints": existing notes that may deserve an edge. | The LLM writes the content, code dedups and persists it |
 | `link A B <type> "why"` | Records a typed edge (entity / causal / temporal / semantic / supersedes); `supersedes` propagates an invalidation marker onto the older note. | The LLM judges the relation, code writes it |
 | `distill` | Lists the Sessions that are still raw evidence awaiting distillation. | Code detects, the LLM or a human distils |
@@ -99,6 +100,7 @@ Any exception is silently swallowed. Every injection appends one line to `~/.cac
 | [Graphiti](https://github.com/getzep/graphiti) | The "invalidate, don't delete" bi-temporal idea | The minimal subset only: `supersedes` propagation and downweighted recall with a replacement label; no point-in-time queries |
 | [Letta](https://github.com/letta-ai/letta) | Core memory blocks (a data-driven resident set), background curation | The resident list is one Markdown file; background curation becomes a scheduled review task |
 | [A-MEM](https://arxiv.org/abs/2502.12102) | New memories trigger neighbourhood reorganization | `remember` receipts carry neighbour hints; whether to actually create an edge is still up to the LLM or you |
+| [OpenViking](https://github.com/volcengine/OpenViking) | L0/L1/L2 progressive context loading, directory semantic containers, path-scoped retrieval and observable retrieval trajectories | Dropped the daemon server and async LLM sidecar queue (avoiding dedup fragmentation and lag); implemented deterministic on-demand `read --level L0\|L1\|L2`, `overview`, and `recall --folder/--trace` with zero drift |
 
 ## Quick start
 
@@ -107,7 +109,9 @@ Zero configuration: clone it and it runs (the vault root is the repository itsel
 ```bash
 git clone https://github.com/<you>/obsidian-agent-memory.git
 cd obsidian-agent-memory
-python3 meta/memory_cli.py recall "test query"
+python3 meta/memory_cli.py recall "test query" --trace
+python3 meta/memory_cli.py overview                    # L1 directory overview
+python3 meta/memory_cli.py read <slug> --level L1      # L1 note outline with line numbers
 python3 meta/memory_cli.py remember --title my-first-memory --folder Patterns \
     --desc "My first memory" --text "A test memory long enough to be worth storing."
 python3 meta/rebuild_index.py            # rebuild Index.md
@@ -142,7 +146,7 @@ export MEMORY_VAULT_ROOT=/path/to/your/vault
 
 ## Tests
 
-39 regression checks. Fixed fixtures cover multi-term recall, English singular/plural matching, five relation types, and the Codex hook protocol. Writes run against temporary fixtures or copies. Real-corpus calibration checks are **skipped automatically** in a sample-only checkout (16 pass, 23 skip).
+50 regression checks. Fixed fixtures cover multi-term recall, English singular/plural matching, five relation types, the Codex hook protocol, L0/L1/L2 progressive reading, directory overviews, folder-scoped recall and white-box retrieval traces. Writes run against temporary fixtures or copies. Real-corpus calibration checks are **skipped automatically** in a sample-only checkout (27 pass, 23 skip).
 
 ## Known limits (when to move to something stronger)
 

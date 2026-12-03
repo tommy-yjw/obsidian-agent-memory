@@ -86,6 +86,33 @@ def fm_scalar(fm, *keys):
     return None
 
 
+def parse_tags(fm):
+    """解析 frontmatter 的 tags 列表(支持块风格与行内 [a, b] 风格)。"""
+    out, i = [], 0
+    while i < len(fm):
+        m = re.match(r"^tags:\s*(.*)$", fm[i])
+        if not m:
+            i += 1
+            continue
+        rest = m.group(1).strip()
+        if rest.startswith("[") and rest.endswith("]"):
+            for item in rest[1:-1].split(","):
+                t = item.strip().strip("\"'")
+                if t and t not in out:
+                    out.append(t)
+            break
+        i += 1
+        while i < len(fm) and fm[i].startswith((" ", "\t")):
+            s = fm[i].strip()
+            if s.startswith("- "):
+                t = s[2:].strip().strip("\"'")
+                if t and t not in out:
+                    out.append(t)
+            i += 1
+        break
+    return out
+
+
 class Note:
     __slots__ = ("store", "path", "text", "fm", "body", "slug", "title", "description", "_lower", "_date")
 
@@ -124,6 +151,9 @@ class Note:
     def superseded(self):
         """frontmatter 标了 status: superseded 即失效旧结论(Graphiti 式"失效而非删除")。"""
         return any(re.match(r"^status:\s*superseded\s*$", l) for l in self.fm)
+
+    def tags(self):
+        return parse_tags(self.fm)
 
 
 def notes(store="all"):
@@ -350,29 +380,76 @@ def _lexical(ns, tok):
     return res
 
 
-def recall(query, store="all", limit=6, min_score=3.5, hops=2, decay=0.6, expand_seeds=4):
+def _parse_folders(folder):
+    """把目录过滤参数规范化为 FOLDERS 里的标准目录集合;空值返回 None。"""
+    if not folder:
+        return None
+    raw = [folder] if isinstance(folder, str) else list(folder)
+    canon = {k.lower(): k for k in FOLDERS}
+    out = set()
+    for part in raw:
+        for item in str(part).split(","):
+            name = item.strip()
+            if not name:
+                continue
+            key = canon.get(name.lower())
+            if not key:
+                raise ValueError("folder 需为以下之一: %s" % ", ".join(FOLDERS))
+            out.add(key)
+    return out or None
+
+
+def recall(query, store="all", limit=6, min_score=3.5, hops=2, decay=0.6, expand_seeds=4, folder=None):
     """图遍历 + 词面匹配,两份排名用 RRF 融合。过不了门槛的不算种子。
     通过条件:总分 ≥ min_score,且有一条强证据(权重 ≥ 2.5),或命中多个查询词并有
-    一条中等证据(权重 ≥ 2)。多个话题可以共同支持相关性,单个泛词仍不能靠堆分过关。"""
+    一条中等证据(权重 ≥ 2)。多个话题可以共同支持相关性,单个泛词仍不能靠堆分过关。
+    支持 folder 目录限定(借鉴 OpenViking 路径收敛)并返回可观测检索轨迹 trace。"""
+    allowed_folders = _parse_folders(folder)
     ns = notes(store)
-    empty = {"query": query, "items": [], "seeds": 0, "weak": []}
-    if not ns or not query.strip():
+    words, q_cjk, tri = tokenize(query or "")
+    trace = {
+        "scanned": len(ns),
+        "scope": sorted(allowed_folders) if allowed_folders else [],
+        "tokens": {"words": words, "cjk": q_cjk, "tri_count": len(tri)},
+        "lexical_candidates": 0,
+        "seeds": 0,
+        "folders": [],
+        "hops": [],
+        "converged_at": 0,
+        "superseded_demoted": 0,
+    }
+    empty = {"query": query, "items": [], "seeds": 0, "weak": [], "trace": trace}
+    if not ns or not (query or "").strip():
         return empty
-    lex = _lexical(ns, tokenize(query))
+    by_key = {n.key: n for n in ns}
+    lex = _lexical(ns, (words, q_cjk, tri))
+    if allowed_folders:
+        lex = {k: v for k, v in lex.items() if by_key[k].store == "vault" and by_key[k].folder in allowed_folders}
+    trace["lexical_candidates"] = len(lex)
 
     def passes(score, ev, terms):
         supported = ev[0][0] >= 2.5 or (len(terms) >= 2 and ev[0][0] >= 2.0)
         return score >= min_score and supported
 
     seeds = {k: v for k, v in lex.items() if passes(*v)}
+    trace["seeds"] = len(seeds)
     out = dict(empty)
     if not seeds:
         out["weak"] = [
-            {"slug": n.slug, "store": n.store, "score": round(v[0], 2), "why": [e[1] for e in v[1]][:3]}
+            {"slug": by_key[k].slug, "store": by_key[k].store, "score": round(v[0], 2), "why": [e[1] for e in v[1]][:3]}
             for k, v in sorted(lex.items(), key=lambda kv: -kv[1][0])[:3]
-            for n in (next(x for x in ns if x.key == k),)
         ]
         return out
+    folder_stats = {}
+    for k, v in seeds.items():
+        fname = by_key[k].folder if by_key[k].store == "vault" else "study"
+        st = folder_stats.setdefault(fname, [0, 0.0])
+        st[0] += 1
+        st[1] = max(st[1], v[0])
+    trace["folders"] = [
+        {"folder": f, "seeds": c, "top_score": round(s, 2)}
+        for f, (c, s) in sorted(folder_stats.items(), key=lambda kv: (-kv[1][1], -kv[1][0], kv[0]))
+    ]
     nodes, adj = build_graph(ns)
     und = _undirected(adj)
     superseded_by = {}  # 被谁替代:dst <- [src...](边类型 supersedes)
@@ -384,6 +461,7 @@ def recall(query, store="all", limit=6, min_score=3.5, hops=2, decay=0.6, expand
     top = ranked[0][1][0]
     score, parent = {k: v[0] / top for k, v in ranked}, {}  # 所有种子都有图分
     frontier = [k for k, _ in ranked[:expand_seeds]]  # 只有最强的几个向外扩散
+    converged_at = 0
     for depth in range(1, hops + 1):  # 逐层扩散,每层乘 边权重 × 衰减
         nxt = {}
         for cur in frontier:
@@ -391,12 +469,16 @@ def recall(query, store="all", limit=6, min_score=3.5, hops=2, decay=0.6, expand
                 cand = score[cur] * w * decay
                 if dst not in seeds and cand > score.get(dst, 0.0) + 1e-9:
                     nxt[dst] = (cand, cur)
+        trace["hops"].append({"depth": depth, "frontier": len(frontier), "expanded": len(nxt)})
         for dst, (cand, cur) in nxt.items():
             score[dst] = cand
             parent[dst] = cur
         frontier = list(nxt)
         if not frontier:
+            converged_at = depth - 1
             break
+        converged_at = depth
+    trace["converged_at"] = converged_at
 
     def chain(key):
         steps, cur = [], key
@@ -412,10 +494,13 @@ def recall(query, store="all", limit=6, min_score=3.5, hops=2, decay=0.6, expand
 
     by_lex = sorted(seeds, key=lambda k: (-seeds[k][0], k))
     by_graph = sorted(score, key=lambda k: -score[k])
+    if allowed_folders:
+        by_graph = [k for k in by_graph if nodes[k].store == "vault" and nodes[k].folder in allowed_folders]
     fused = {}
     for ranking, weight in ((by_lex, 0.6), (by_graph, 0.4)):
         for rank, k in enumerate(ranking, 1):
             fused[k] = fused.get(k, 0.0) + weight / (60 + rank)
+    trace["superseded_demoted"] = sum(1 for k in fused if nodes[k].superseded())
     fused = {k: (v * 0.35 if nodes[k].superseded() else v) for k, v in fused.items()}  # 失效旧结论降权到替代者之后
     items = []
     for k in sorted(fused, key=lambda k: -fused[k])[:limit]:
@@ -439,12 +524,42 @@ def recall(query, store="all", limit=6, min_score=3.5, hops=2, decay=0.6, expand
     return out
 
 
-def format_recall(r, brief=False):
+def _format_trace(tr):
+    tok = tr.get("tokens") or {}
+    parts = []
+    if tok.get("words"):
+        parts.append("词=" + ",".join(tok["words"]))
+    if tok.get("cjk"):
+        parts.append("中文=%s(%d个3-gram)" % (tok["cjk"], tok.get("tri_count", 0)))
+    scope = "/".join(tr["scope"]) if tr.get("scope") else "全目录"
+    lines = [
+        "检索轨迹:",
+        "  范围: %s | 扫描 %d 篇 → 词面候选 %d → 过阈值种子 %d" % (
+            scope, tr.get("scanned", 0), tr.get("lexical_candidates", 0), tr.get("seeds", 0)),
+    ]
+    if parts:
+        lines.append("  分词: " + " ; ".join(parts))
+    if tr.get("folders"):
+        lines.append("  目录分布: " + " | ".join(
+            "%s:%d篇(最高%.2f)" % (f["folder"], f["seeds"], f["top_score"]) for f in tr["folders"]))
+    if tr.get("hops"):
+        hops_s = " → ".join("第%d跳(前沿%d/扩出%d)" % (h["depth"], h["frontier"], h["expanded"]) for h in tr["hops"])
+        lines.append("  图扩展: %s (收敛于第%d跳)" % (hops_s, tr.get("converged_at", 0)))
+    if tr.get("superseded_demoted"):
+        lines.append("  失效降权: %d 篇" % tr["superseded_demoted"])
+    return "\n".join(lines)
+
+
+def format_recall(r, brief=False, show_trace=False):
     if not r["items"]:
         if r["weak"]:
-            return "没有足够强的命中。较弱的候选(供参考):\n" + "\n".join(
+            text = "没有足够强的命中。较弱的候选(供参考):\n" + "\n".join(
                 "- [[%s]] %.2f %s" % (w["slug"], w["score"], " / ".join(w["why"])) for w in r["weak"])
-        return "no_results"
+        else:
+            text = "no_results"
+        if show_trace and r.get("trace"):
+            text += "\n\n" + _format_trace(r["trace"])
+        return text
     lines = ["记忆召回:「%s」(直接命中 %d 篇)" % (r["query"], r["seeds"])]
     for i, it in enumerate(r["items"], 1):
         if brief:
@@ -462,6 +577,9 @@ def format_recall(r, brief=False):
             lines.append("   摘要: %s" % it["description"])
         if it.get("superseded"):
             lines.append("   ⚠ 已被 %s 替代(status: superseded,仅作历史参考)" % ", ".join("[[%s]]" % s for s in it["superseded"]))
+    if show_trace and r.get("trace"):
+        lines.append("")
+        lines.append(_format_trace(r["trace"]))
     return "\n".join(lines)
 
 
@@ -779,14 +897,252 @@ def resolve_read(path, store="vault"):
     raise ValueError("path 越界:仅允许记忆库目录之下")
 
 
-def read(path, start_line=1, end_line=200, store="vault"):
+_GENERIC_TAGS = {"记忆引擎", "zcode记忆", "meta"} | set(FOLDERS.values())
+
+
+def _store_of_path(rp):
+    for s in DEFAULT_ROOTS:
+        try:
+            rp.relative_to(root(s).resolve())
+            return s
+        except ValueError:
+            continue
+    return "vault"
+
+
+def _note_outline(lines):
+    """提取笔记的 Markdown 标题目录(带 1-based 行号)与前若干要点行,跳过 frontmatter 与围栏代码块。"""
+    body_start = 0
+    if lines and lines[0].strip() == "---":
+        end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
+        if end is not None:
+            body_start = end + 1
+    headings, preview, in_fence = [], [], False
+    preview_chars = 0
+    for idx in range(body_start, len(lines)):
+        raw = lines[idx]
+        s = raw.strip()
+        if s.startswith(("```", "~~~")):
+            in_fence = not in_fence
+            continue
+        if in_fence or not s:
+            continue
+        if re.match(r"^#{1,4}\s+\S", s):
+            headings.append((idx + 1, s))
+            continue
+        if re.fullmatch(r"[-*_]{3,}", s):
+            continue
+        if len(preview) < 8 and preview_chars < 1200:
+            clip = s[:180] + ("…" if len(s) > 180 else "")
+            preview.append((idx + 1, clip))
+            preview_chars += len(clip)
+    return headings, preview
+
+
+def _format_note_l0_l1(rp, text, store_name, level):
+    """按 OpenViking L0/L1 渐进加载口径,确定性生成单篇笔记的抽象(L0)或概览(L1)。"""
+    lines = text.split("\n")
+    note = Note(store_name, rp, text)
+    ns = notes(store_name)
+    nodes, adj = build_graph(ns)
+    superseded_by = [
+        nodes[src].slug
+        for src, edges in adj.items()
+        if note.key in edges and edges[note.key][0] == "supersedes"
+    ]
+    desc = re.sub(r"\s+", " ", note.description).strip()
+    if not desc:
+        _, preview = _note_outline(lines)
+        desc = preview[0][1] if preview else "(无摘要)"
+    folder_label = note.folder if store_name == "vault" else "study"
+    out = ["# [%s] %s (%s | %s)" % (level, note.slug, folder_label, store_name), "路径: %s" % rp]
+    if note.date():
+        out.append("日期: %s" % note.date())
+    tags = note.tags()
+    if tags:
+        out.append("标签: %s" % ", ".join(tags))
+    if note.superseded():
+        by = ", ".join("[[%s]]" % s for s in superseded_by) if superseded_by else "新笔记"
+        out.append("状态: ⚠ superseded (已被 %s 替代)" % by)
+    out.append("摘要: %s" % desc)
+    out.append("规模: %d 行" % len(lines))
+    if level == "L0":
+        return "\n".join(out)
+
+    headings, preview = _note_outline(lines)
+    if headings:
+        out.append("")
+        out.append("## 结构目录")
+        for lineno, h in headings[:24]:
+            out.append("- [L%d] %s" % (lineno, h))
+        if len(headings) > 24:
+            out.append("- … 其余 %d 个标题略" % (len(headings) - 24))
+    if preview:
+        out.append("")
+        out.append("## 要点预览")
+        for lineno, line in preview:
+            out.append("- [L%d] %s" % (lineno, line))
+    outgoing = [
+        (nodes[dst].slug, etype, ctx)
+        for dst, (etype, _w, ctx) in sorted(adj.get(note.key, {}).items(), key=lambda kv: (-kv[1][1], kv[0]))
+        if dst in nodes
+    ]
+    incoming = [
+        (nodes[src].slug, edges[note.key][0], edges[note.key][2])
+        for src, edges in adj.items()
+        if note.key in edges and src in nodes
+    ]
+    incoming.sort(key=lambda x: (-EDGE_TYPES.get(x[1], 0), x[0]))
+    if outgoing or incoming:
+        out.append("")
+        out.append("## 关联关系")
+        for slug, etype, ctx in outgoing[:8]:
+            out.append("- 出边 —%s→ [[%s]]%s" % (etype, slug, (" (%s)" % ctx) if ctx else ""))
+        for slug, etype, ctx in incoming[:8]:
+            out.append("- 入边 ←%s— [[%s]]%s" % (etype, slug, (" (%s)" % ctx) if ctx else ""))
+    out.append("")
+    out.append("提示: 如需正文细节,调用 read --level L2 --start <行号> 按需下钻。")
+    return "\n".join(out)
+
+
+def read(path, start_line=1, end_line=200, store="vault", level="L2"):
+    """分层读取笔记(借鉴 OpenViking L0/L1/L2 渐进加载):
+    L0 = 元数据 + 一句话摘要; L1 = L0 + 带行号标题目录 + 要点预览 + 图邻域; L2 = 正文按行读取。"""
+    lvl = (level or "L2").strip().upper()
+    if lvl not in ("L0", "L1", "L2"):
+        raise ValueError("level 需为 L0 / L1 / L2 之一,收到: %r" % level)
     rp = resolve_read(path, store)
     if not rp.is_file():
         return "not_found: %s" % path
-    lines = rp.read_text(encoding="utf-8", errors="replace").split("\n")
+    text = rp.read_text(encoding="utf-8", errors="replace")
+    if lvl in ("L0", "L1"):
+        return _format_note_l0_l1(rp, text, _store_of_path(rp), lvl)
+    lines = text.split("\n")
     start = max(1, int(start_line))
     end = min(len(lines), max(int(end_line), start), start + 399)
     return "# %s (lines %d-%d of %d)\n%s" % (rp, start, end, len(lines), "\n".join(lines[start - 1:end]))
+
+
+def _folder_summary(folder, folder_notes, und):
+    superseded = sum(1 for n in folder_notes if n.superseded())
+    tag_counts = Counter(t for n in folder_notes for t in n.tags() if t not in _GENERIC_TAGS)
+    by_deg = sorted(folder_notes, key=lambda n: (-len(und.get(n.key, {})), n.slug))
+    hubs = [
+        {"slug": n.slug, "degree": len(und.get(n.key, {})), "description": re.sub(r"\s+", " ", n.description)[:80]}
+        for n in by_deg[:3] if len(und.get(n.key, {})) > 0
+    ]
+    by_date = sorted(folder_notes, key=lambda n: (n.date() or "", n.slug), reverse=True)
+    recent = [
+        {"slug": n.slug, "date": n.date(), "description": re.sub(r"\s+", " ", n.description)[:80]}
+        for n in by_date[:3]
+    ]
+    return {
+        "folder": folder,
+        "label": FOLDERS.get(folder, folder),
+        "total": len(folder_notes),
+        "active": len(folder_notes) - superseded,
+        "superseded": superseded,
+        "top_tags": [t for t, _ in tag_counts.most_common(5)],
+        "hubs": hubs,
+        "recent": recent,
+    }
+
+
+def overview(target="", store="vault"):
+    """按需生成的 L1 目录/笔记结构概览(借鉴 OpenViking 语义容器,纯确定性计算、零 LLM 成本、永不漂移)。
+    target 为空 = 全库五目录语义容器概览; target 为目录名 = 单目录 L1 概览; target 为 slug/路径 = 单篇 L1 概览。"""
+    t = (target or "").strip()
+    if t:
+        canon = {k.lower(): k for k in FOLDERS}
+        if t.lower() == "study":
+            st_notes = notes("study")
+            items = [
+                {"slug": n.slug, "lines": len(n.text.split("\n")),
+                 "description": re.sub(r"\s+", " ", n.description)[:100]}
+                for n in st_notes
+            ]
+            return {"kind": "study", "root": str(root("study")), "total": len(items), "notes": items}
+        if t.lower() in canon:
+            fname = canon[t.lower()]
+            ns = notes("vault")
+            _, adj = build_graph(ns)
+            und = _undirected(adj)
+            fnotes = [n for n in ns if n.folder == fname]
+            summary = _folder_summary(fname, fnotes, und)
+            summary["kind"] = "folder"
+            summary["notes"] = [
+                {
+                    "slug": n.slug,
+                    "date": n.date(),
+                    "superseded": n.superseded(),
+                    "degree": len(und.get(n.key, {})),
+                    "description": re.sub(r"\s+", " ", n.description)[:100],
+                }
+                for n in sorted(fnotes, key=lambda x: (x.superseded(), -len(und.get(x.key, {})), x.slug))
+            ]
+            return summary
+        return {"kind": "note", "target": t, "store": store, "text": read(t, store=store, level="L1")}
+
+    if store == "study":
+        return overview("study", store="study")
+    ns = notes("vault")
+    _, adj = build_graph(ns)
+    und = _undirected(adj)
+    containers = []
+    for fname in FOLDERS:
+        fnotes = [n for n in ns if n.folder == fname]
+        containers.append(_folder_summary(fname, fnotes, und))
+    res = {
+        "kind": "vault",
+        "root": str(root("vault")),
+        "total": sum(c["total"] for c in containers),
+        "folders": containers,
+    }
+    if store == "all" and root("study").is_dir():
+        st_notes = notes("study")
+        res["study"] = {"root": str(root("study")), "total": len(st_notes)}
+    return res
+
+
+def format_overview(r):
+    if r["kind"] == "note":
+        return r["text"]
+    if r["kind"] == "study":
+        lines = ["# [L1] study 学习库概览 (%d 篇)" % r["total"], "路径: %s" % r["root"], ""]
+        for it in r["notes"]:
+            lines.append("- [[%s]] (%d行) — %s" % (it["slug"], it["lines"], it["description"] or "(无摘要)"))
+        return "\n".join(lines)
+    if r["kind"] == "folder":
+        lines = [
+            "# [L1] %s（%s）概览 — 共 %d 篇（有效 %d，已失效 %d）" % (
+                r["folder"], r["label"], r["total"], r["active"], r["superseded"]),
+        ]
+        if r["top_tags"]:
+            lines.append("高频标签: %s" % ", ".join(r["top_tags"]))
+        if r["hubs"]:
+            lines.append("枢纽节点: " + " ; ".join("[[%s]](度%d)" % (h["slug"], h["degree"]) for h in r["hubs"]))
+        lines.append("")
+        for it in r["notes"]:
+            badge = " [superseded]" if it["superseded"] else ""
+            lines.append("- [[%s]]%s — %s" % (it["slug"], badge, it["description"] or "(无摘要)"))
+        return "\n".join(lines)
+    lines = ["# [L1] 记忆库目录概览 — 共 %d 篇" % r["total"], "路径: %s" % r["root"]]
+    for c in r["folders"]:
+        lines.append("")
+        lines.append("## %s（%s，%d 篇；有效 %d / 失效 %d）" % (
+            c["folder"], c["label"], c["total"], c["active"], c["superseded"]))
+        if c["top_tags"]:
+            lines.append("- 标签: %s" % ", ".join(c["top_tags"]))
+        if c["hubs"]:
+            lines.append("- 枢纽: " + " ; ".join("[[%s]](度%d)" % (h["slug"], h["degree"]) for h in c["hubs"]))
+        if c["recent"]:
+            lines.append("- 最近: " + " ; ".join(
+                "[[%s]]%s" % (x["slug"], ("(%s)" % x["date"]) if x["date"] else "") for x in c["recent"]))
+    if r.get("study"):
+        lines.append("")
+        lines.append("## study（学习笔记库，%d 篇）" % r["study"]["total"])
+        lines.append("- 路径: %s（用 overview study 查看明细）" % r["study"]["root"])
+    return "\n".join(lines)
 
 
 def index(store="vault"):

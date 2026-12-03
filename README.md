@@ -14,11 +14,11 @@ Markdown 文件是唯一事实源;一个只用标准库的 Python 引擎提供 `
 
 **零常驻服务、零 API key、零第三方依赖**——记忆始终是你可以直接读、改、备份、迁移的普通笔记。
 
-设计取舍的完整记录见 [DESIGN.md](DESIGN.md)。方法论综合了 ReMe、TencentDB Agent Memory、mnemon、Graphiti、Letta、A-MEM 六家经验(见[站在巨人的肩膀上](#站在巨人的肩膀上)),实现是独立的,约 1200 行 Python。
+设计取舍的完整记录见 [DESIGN.md](DESIGN.md)。方法论综合了 ReMe、TencentDB Agent Memory、mnemon、Graphiti、Letta、A-MEM、OpenViking 七家经验(见[站在巨人的肩膀上](#站在巨人的肩膀上)),实现是独立的,约 1500 行 Python。
 
 ## 为什么
 
-Agent 跨会话失忆;市面方案大致分四种模式(逐项对比见 [DESIGN.md](DESIGN.md#9-与六家的完整对照)):
+Agent 跨会话失忆;市面方案大致分四种模式(逐项对比见 [DESIGN.md](DESIGN.md#9-与七家的完整对照)):
 
 | 模式 | 代表 | 记忆存在哪 | 谁来整理 |
 |---|---|---|---|
@@ -63,7 +63,8 @@ Agent 跨会话失忆;市面方案大致分四种模式(逐项对比见 [DESIGN.
 
 | 原语 | 做什么 | 判断谁做 |
 |---|---|---|
-| `recall "问题"` | 词面匹配(罕见度加权)打分,沿带类型的边扩散两跳,RRF 融合;每篇带依据、命中词、到达路径;失效笔记降权并标注替代者 | 代码算分,agent 决定用不用 |
+| `recall "问题"` | 词面匹配(罕见度加权)打分,沿带类型的边扩散两跳,RRF 融合;每篇带依据、命中词、到达路径;支持 `--folder` 目录限定与 `--trace` 白盒检索轨迹;失效笔记降权并标注替代者 | 代码算分,agent 决定用不用 |
+| `overview [目录或slug]` | 确定性按需生成 L1 目录语义容器概览(各目录篇数/失效数/高频标签/枢纽节点/最近更新)或单篇 L1 结构目录;配合 `read --level L0\|L1\|L2` 实现渐进加载,零 LLM 成本且永不漂移 | 代码汇总结构,agent 按需下钻 L2 |
 | `remember --title --folder --desc --text` | 逐句 4-gram 去重(已知跳过并报出处);新事实追加到所属笔记或新建;补 frontmatter;重建索引;回执附"近邻提醒"(可能值得 link 的既有笔记) | LLM 写内容,代码去重落盘 |
 | `link A B <类型> "为什么"` | 记带类型的边(entity / causal / temporal / semantic / supersedes);supersedes 联动旧笔记失效标注 | LLM 判断关系,代码写入 |
 | `distill` | 列出待提炼的 Sessions 原始证据 | 代码检测,LLM 或人提炼 |
@@ -98,6 +99,7 @@ $ python3 meta/memory_cli.py remember --title prefer-rg-for-search --folder Patt
 | [Graphiti](https://github.com/getzep/graphiti) | "失效而非删除"的双时态思想 | 只取最小集:supersedes 联动 + 召回降权标注;不做任意时点查询 |
 | [Letta](https://github.com/letta-ai/letta) | 核心记忆块(常驻集合数据化)、后台整理 | 常驻清单 = 一篇 Markdown;后台整理 = 定时回顾任务 |
 | [A-MEM](https://arxiv.org/abs/2502.12102) | 新记忆触发邻居重组 | remember 回执附近邻提醒;建不建边仍由 LLM 或人决定 |
+| [OpenViking](https://github.com/volcengine/OpenViking) | L0/L1/L2 渐进上下文加载、目录语义容器、路径限定检索与可观测检索轨迹 | 不用常驻服务和异步 LLM 边车队列(避开去重碎片与滞后);用纯确定性 `read --level L0\|L1\|L2`、`overview` 与 `recall --folder/--trace` 实时计算、零漂移 |
 
 ## 快速开始
 
@@ -106,7 +108,9 @@ $ python3 meta/memory_cli.py remember --title prefer-rg-for-search --folder Patt
 ```bash
 git clone https://github.com/<you>/obsidian-agent-memory.git
 cd obsidian-agent-memory
-python3 meta/memory_cli.py recall "测试查询"
+python3 meta/memory_cli.py recall "测试查询" --trace
+python3 meta/memory_cli.py overview                    # L1 目录概览
+python3 meta/memory_cli.py read <slug> --level L1      # L1 单篇结构目录(带行号)
 python3 meta/memory_cli.py remember --title my-first-memory --folder Patterns \
     --desc "第一条记忆" --text "这是一条足够长的测试记忆内容。"
 python3 meta/rebuild_index.py            # 重建 Index.md
@@ -141,7 +145,7 @@ export MEMORY_VAULT_ROOT=/path/to/your/vault
 
 ## 测试
 
-39 项回归:固定样例覆盖多词召回、英文单复数、五类关系和 Codex 钩子协议;写操作打在临时样例或副本上,不碰真库。依赖真实语料的效果校准在开源检出里**自动跳过**(样例库中 16 项通过、23 项跳过)。
+50 项回归:固定样例覆盖多词召回、英文单复数、五类关系、Codex 钩子协议,以及 L0/L1/L2 分层读取、目录概览、目录限定检索与白盒检索轨迹;写操作打在临时样例或副本上,不碰真库。依赖真实语料的效果校准在开源检出里**自动跳过**(样例库中 27 项通过、23 项跳过)。
 
 ## 已知边界(何时该换更强的方案)
 
