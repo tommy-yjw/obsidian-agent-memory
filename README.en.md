@@ -10,11 +10,11 @@
 
 > Turn an ordinary Obsidian vault into **long-term memory shared by humans and AI agents**.
 
-Markdown files are the single source of truth. A dependency-free Python engine exposes four primitives — `recall`, `remember`, `link`, `distill` — through three entry points: **CLI**, **MCP**, and **session hooks**.
+Markdown files are the single source of truth. A dependency-free Python engine exposes five primitives — `recall`, `overview`, `remember`, `link`, `distill` — through three entry points: **CLI**, **MCP**, and **session hooks**.
 
 **No daemon, no API key, no third-party dependencies** — your memory stays a plain note you can read, edit, back up and migrate.
 
-Every trade-off is recorded in [DESIGN.md](DESIGN.md). The methodology draws on seven projects — ReMe, TencentDB Agent Memory, mnemon, Graphiti, Letta, A-MEM and OpenViking (see [Standing on the shoulders of giants](#standing-on-the-shoulders-of-giants)) — but the implementation is independent: roughly 1,500 lines of Python.
+Every trade-off is recorded in [DESIGN.md](DESIGN.md). The methodology draws on seven projects — ReMe, TencentDB Agent Memory, mnemon, Graphiti, Letta, A-MEM and OpenViking (see [Standing on the shoulders of giants](#standing-on-the-shoulders-of-giants)) — but the implementation is independent: roughly 1,800 lines of Python.
 
 ## Why
 
@@ -59,7 +59,7 @@ This project takes a different position:
 
 `distill` deterministically surfaces the Sessions that no upper-layer memory references yet — that is, the ones still un-distilled L0. Distillation writes an upper-layer note with `remember --link "<session-slug>:entity:distilled from this record"`: **the provenance edge *is* the completion marker**, mirroring TAM's white-box provenance, but built into the data structure rather than a side log.
 
-## The four primitives
+## The five primitives
 
 | Primitive | What it does | Who decides |
 |---|---|---|
@@ -126,6 +126,8 @@ export MEMORY_VAULT_ROOT=/path/to/your/vault
 
 **Codex integration**: local CLI and desktop sessions support AGENTS, MCP, and session hooks. See the [Codex setup guide (Chinese)](docs/codex.md), with copyable [TOML](docs/codex/config.toml.example) and [hooks.json](docs/codex/hooks.json.example) examples.
 
+**Antigravity integration**: bundle as a global plugin under `~/.gemini/config/plugins/obsidian-memory/` (`mcp_config.json`, `rules/AGENTS.md`, and `SessionStart` / `PreInvocation` hooks emitting `injectSteps`) so it can be toggled from Customizations.
+
 **Register the session hooks** (the following is ZCode's `~/.zcode/cli/config.json` format; use the dedicated examples above for Codex):
 
 ```json
@@ -137,16 +139,19 @@ export MEMORY_VAULT_ROOT=/path/to/your/vault
 } } }
 ```
 
-**Register the MCP server** (any MCP client):
+**Register the MCP server** (any MCP client, 8 tools):
 
 ```json
 { "mcpServers": { "memory-vault": { "command": "uv",
   "args": ["run", "--with", "mcp", "python", "<repo>/meta/memory_mcp.py"] } } }
 ```
 
-## Tests
+> Tip: to skip per-launch `uv` environment resolution and avoid `uv` cache lock contention with long-lived MCP processes, create a dedicated venv (`uv venv ~/.cache/obsidian-memory-venv && uv pip install --python ~/.cache/obsidian-memory-venv/bin/python mcp`) and point `command` directly at its `python` binary.
 
-53 regression checks. Fixed fixtures cover multi-term recall, English singular/plural matching, five relation types, the Codex hook protocol, L0/L1/L2 progressive reading, directory overviews, folder-scoped recall, white-box retrieval traces and in-memory stat-cache invalidation. Writes run against temporary fixtures or copies. Real-corpus calibration checks are **skipped automatically** in a sample-only checkout (30 pass, 23 skip).
+## Performance & tests
+
+- **Pure-Python performance** (zero third-party dependencies, no on-disk cache): the engine maintains an in-memory cache validated by `(mtime_ns, ctime_ns, size, ino)` for `Note` objects, the link graph and the 4-gram dedup inverted index, plus substring prefiltering in `_lexical`. On a real ~150-note / 1 MB vault, warm MCP calls take roughly **3–6 ms** for `recall`, **1.4 ms** for `overview`, **0.9 ms** for `read --level L1` and **0.7 ms** for `dedupe` (short-lived CLI runs ~40–70 ms end-to-end).
+- **53 regression checks**: fixed fixtures cover multi-term recall, English singular/plural matching, five relation types, the Codex hook protocol, L0/L1/L2 progressive reading, directory overviews, folder-scoped recall, white-box retrieval traces and in-memory stat-cache invalidation. Writes run against temporary fixtures or copies. Real-corpus calibration checks are **skipped automatically** in a sample-only checkout (30 pass, 23 skip).
 
 ## Known limits (when to move to something stronger)
 
