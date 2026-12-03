@@ -146,7 +146,7 @@ export MEMORY_VAULT_ROOT=/path/to/your/vault
 
 ## Tests
 
-50 regression checks. Fixed fixtures cover multi-term recall, English singular/plural matching, five relation types, the Codex hook protocol, L0/L1/L2 progressive reading, directory overviews, folder-scoped recall and white-box retrieval traces. Writes run against temporary fixtures or copies. Real-corpus calibration checks are **skipped automatically** in a sample-only checkout (27 pass, 23 skip).
+53 regression checks. Fixed fixtures cover multi-term recall, English singular/plural matching, five relation types, the Codex hook protocol, L0/L1/L2 progressive reading, directory overviews, folder-scoped recall, white-box retrieval traces and in-memory stat-cache invalidation. Writes run against temporary fixtures or copies. Real-corpus calibration checks are **skipped automatically** in a sample-only checkout (30 pass, 23 skip).
 
 ## Known limits (when to move to something stronger)
 

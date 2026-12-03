@@ -656,5 +656,39 @@ class RecallTrajectoryAndScopeTests(_FixtureMixin, unittest.TestCase):
         self.assertIn("检索轨迹:", out)
 
 
+class CacheTests(_FixtureMixin, unittest.TestCase):
+    """进程内 stat 内存缓存:未修改时复用对象与倒排,外部改盘或写入后自动失效。"""
+
+    def test_note_cache_reuses_and_invalidates_on_external_edit(self):
+        e.clear_cache()
+        self.add_note("cached-note", "初始摘要", "初始正文内容。")
+        first = e.notes("vault")
+        second = e.notes("vault")
+        self.assertIs(first[0], second[0], "未改动时应直接复用缓存的 Note 对象")
+        # 外部直接改写文件(哪怕在极短时间内)应自动失效重读
+        path = first[0].path
+        path.write_text("---\ntitle: cached-note\ndescription: \"更新后的摘要内容\"\nfolder: Entities\ncreated: 2026-12-03\n---\n\n更新后的全新正文。\n", encoding="utf-8")
+        third = e.notes("vault")
+        self.assertIsNot(first[0], third[0])
+        self.assertEqual(third[0].description, "更新后的摘要内容")
+
+    def test_dedupe_cache_invalidates_after_remember(self):
+        e.clear_cache()
+        self.add_note("seed-note", "种子", "一条已存在的种子记录内容。")
+        (e.root("vault") / "Index.md").write_text("---\ntitle: Index\nupdated: 2026-12-03\n---\n\n## Entities\n", encoding="utf-8")
+        fact = "这是一条测试去重缓存失效的新事实内容。"
+        self.assertEqual(e.dedupe([fact], e.notes("vault"))[0]["state"], "new")
+        e.remember(fact, "cache-fresh-note", "缓存验证", "Entities")
+        self.assertEqual(e.dedupe([fact], e.notes("vault"))[0]["state"], "known")
+
+    def test_read_l1_scans_notes_only_once(self):
+        e.clear_cache()
+        self.add_note("single-scan", "单次扫盘测试", "# 标题\n\n正文内容。")
+        with mock.patch.object(e, "notes", wraps=e.notes) as wrapped:
+            out = e.read("single-scan", store="vault", level="L1")
+        self.assertIn("# [L1] single-scan", out)
+        self.assertEqual(wrapped.call_count, 1, "read(L1) 不应重复扫描 notes()")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
