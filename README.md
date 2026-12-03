@@ -10,11 +10,11 @@
 
 > 把一个普通的 Obsidian vault 变成**人与 AI agent 共用的长期记忆**。
 
-Markdown 文件是唯一事实源;一个只用标准库的 Python 引擎提供 `recall / remember / link / distill` 四个原语,经 **CLI、MCP、会话钩子**三个入口供人和 agent 使用。
+Markdown 文件是唯一事实源;一个只用标准库的 Python 引擎提供 `recall / overview / remember / link / distill` 五个原语,经 **CLI、MCP、会话钩子**三个入口供人和 agent 使用。
 
 **零常驻服务、零 API key、零第三方依赖**——记忆始终是你可以直接读、改、备份、迁移的普通笔记。
 
-设计取舍的完整记录见 [DESIGN.md](DESIGN.md)。方法论综合了 ReMe、TencentDB Agent Memory、mnemon、Graphiti、Letta、A-MEM、OpenViking 七家经验(见[站在巨人的肩膀上](#站在巨人的肩膀上)),实现是独立的,约 1500 行 Python。
+设计取舍的完整记录见 [DESIGN.md](DESIGN.md)。方法论综合了 ReMe、TencentDB Agent Memory、mnemon、Graphiti、Letta、A-MEM、OpenViking 七家经验(见[站在巨人的肩膀上](#站在巨人的肩膀上)),实现是独立的,约 1800 行 Python。
 
 ## 为什么
 
@@ -59,7 +59,7 @@ Agent 跨会话失忆;市面方案大致分四种模式(逐项对比见 [DESIGN.
 
 `distill` 命令确定性地找出"还没被上层记忆引用过的 Sessions"(= 未提炼的 L0);提炼时用 `remember` 写入上层并带 `--link "<session-slug>:entity:提炼自该记录"`——**溯源边即提炼完成的标记**,与 TAM 的白盒溯源同理,但做进了数据结构而非旁路日志。
 
-## 四个原语
+## 五个原语
 
 | 原语 | 做什么 | 判断谁做 |
 |---|---|---|
@@ -125,6 +125,8 @@ export MEMORY_VAULT_ROOT=/path/to/your/vault
 
 **Codex 接入**:已支持本地 CLI / 桌面端的 AGENTS、MCP 和会话钩子。按 [Codex 接入指南](docs/codex.md)配置,内附可复制的 TOML / hooks.json 示例。
 
+**Antigravity 接入**:可打包为全局插件 `~/.gemini/config/plugins/obsidian-memory/`（内置 `mcp_config.json`、`rules/AGENTS.md` 与适配 `SessionStart` / `PreInvocation` `injectSteps` 协议的钩子脚本），在 Customizations 页面一键启停。
+
 **注册会话钩子**(以下为 ZCode 的 `~/.zcode/cli/config.json` 格式;Codex 使用上面的专用示例):
 
 ```json
@@ -136,16 +138,19 @@ export MEMORY_VAULT_ROOT=/path/to/your/vault
 } } }
 ```
 
-**注册 MCP**(任意 MCP 客户端):
+**注册 MCP**(任意 MCP 客户端,暴露 8 个工具):
 
 ```json
 { "mcpServers": { "memory-vault": { "command": "uv",
   "args": ["run", "--with", "mcp", "python", "<仓库路径>/meta/memory_mcp.py"] } } }
 ```
 
-## 测试
+> 提示:如果客户端常驻 MCP 导致 `uv` 缓存锁争用或希望跳过每次环境解析,可用 `uv venv ~/.cache/obsidian-memory-venv && uv pip install --python ~/.cache/obsidian-memory-venv/bin/python mcp` 建一个固定 venv,再把 `command` 直接指向该 venv 的 `python`。
 
-53 项回归:固定样例覆盖多词召回、英文单复数、五类关系、Codex 钩子协议,以及 L0/L1/L2 分层读取、目录概览、目录限定检索、白盒检索轨迹与进程内 stat 缓存失效;写操作打在临时样例或副本上,不碰真库。依赖真实语料的效果校准在开源检出里**自动跳过**(样例库中 30 项通过、23 项跳过)。
+## 性能与测试
+
+- **纯 Python 性能**(无外部依赖、不落盘缓存):引擎内置按文件 `(mtime_ns, ctime_ns, size, ino)` 失效的进程内内存缓存(覆盖 `Note`、图谱与去重 4-gram 倒排)和 `_lexical` 子串预过滤。在约 150 篇 / 1 MB 的真实个人库上实测,常驻 MCP 会话单次 `recall` 约 **3–6 ms**、`overview` 约 **1.4 ms**、`read --level L1` 约 **0.9 ms**、`dedupe` 约 **0.7 ms**(短命 CLI 端到端约 40–70 ms)。
+- **53 项回归测试**:固定样例覆盖多词召回、英文单复数、五类关系、Codex 钩子协议,以及 L0/L1/L2 分层读取、目录概览、目录限定检索、白盒检索轨迹与进程内 stat 缓存失效;写操作打在临时样例或副本上,不碰真库。依赖真实语料的效果校准在开源检出里**自动跳过**(样例库中 30 项通过、23 项跳过)。
 
 ## 已知边界(何时该换更强的方案)
 
