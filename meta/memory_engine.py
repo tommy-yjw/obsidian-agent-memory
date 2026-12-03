@@ -52,6 +52,18 @@ WIKILINK = re.compile(r"\[\[([^\]\n]+?)\]\]")
 MDLINK = re.compile(r"\[[^\]\n]+\]\(([^)\s]+?\.md)(?:#[^)]*)?\)")
 _DATE = re.compile(r"(\d{4}-\d{2}-\d{2})")
 
+# 进程内纯内存缓存(不落盘,按文件 stat 指纹自动失效;常驻 MCP 会话收益显著)
+_NOTE_CACHE = {}    # (store, path_str) -> (sig, Note)
+_GRAPH_CACHE = {}   # corpus_sig -> (nodes, adj, und)
+_DEDUPE_CACHE = {}  # corpus_sig -> (inv, owners)
+
+
+def clear_cache():
+    """清空进程内派生物缓存(不影响磁盘上的任何笔记)。"""
+    _NOTE_CACHE.clear()
+    _GRAPH_CACHE.clear()
+    _DEDUPE_CACHE.clear()
+
 
 def root(store):
     if store not in DEFAULT_ROOTS:
@@ -114,9 +126,10 @@ def parse_tags(fm):
 
 
 class Note:
-    __slots__ = ("store", "path", "text", "fm", "body", "slug", "title", "description", "_lower", "_date")
+    __slots__ = ("store", "path", "text", "fm", "body", "slug", "title", "description",
+                 "_lower", "_date", "_tags", "_stoks", "_meta_cjk", "_superseded", "_sig")
 
-    def __init__(self, store, path, text):
+    def __init__(self, store, path, text, sig=None):
         self.store = store
         self.path = path
         self.text = text
@@ -127,6 +140,11 @@ class Note:
         self.description = description or ""
         self._lower = None
         self._date = None
+        self._tags = None
+        self._stoks = None
+        self._meta_cjk = None
+        self._superseded = None
+        self._sig = sig
 
     @property
     def folder(self):
@@ -150,14 +168,29 @@ class Note:
 
     def superseded(self):
         """frontmatter 标了 status: superseded 即失效旧结论(Graphiti 式"失效而非删除")。"""
-        return any(re.match(r"^status:\s*superseded\s*$", l) for l in self.fm)
+        if self._superseded is None:
+            self._superseded = any(re.match(r"^status:\s*superseded\s*$", l) for l in self.fm)
+        return self._superseded
 
     def tags(self):
-        return parse_tags(self.fm)
+        if self._tags is None:
+            self._tags = parse_tags(self.fm)
+        return self._tags
+
+    def slug_tokens(self):
+        if self._stoks is None:
+            self._stoks = {_ascii_token(token) for token in re.split(r"[^a-z0-9]+", self.slug.lower())}
+        return self._stoks
+
+    def meta_cjk(self):
+        if self._meta_cjk is None:
+            self._meta_cjk = _cjk_of((self.slug + " " + self.description).lower())
+        return self._meta_cjk
 
 
 def notes(store="all"):
-    """加载笔记。vault = 五个记忆文件夹 + meta/;study = 根目录下的 md。"""
+    """加载笔记。vault = 五个记忆文件夹 + meta/;study = 根目录下的 md。
+    按 (mtime_ns, ctime_ns, size, ino) 复用进程内 Note 缓存,文件变动自动重新解析。"""
     out = []
     for s in stores_of(store):
         r = root(s)
@@ -172,10 +205,46 @@ def notes(store="all"):
             if f.name.startswith(".") or f.name in ENTRY_FILES:
                 continue
             try:
-                out.append(Note(s, f, f.read_text(encoding="utf-8", errors="replace")))
+                st = f.stat()
+                sig = (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
+                ck = (s, str(f))
+                cached = _NOTE_CACHE.get(ck)
+                if cached is not None and cached[0] == sig:
+                    out.append(cached[1])
+                    continue
+                note = Note(s, f, f.read_text(encoding="utf-8", errors="replace"), sig=sig)
+                if len(_NOTE_CACHE) > 4096:
+                    _NOTE_CACHE.clear()
+                _NOTE_CACHE[ck] = (sig, note)
+                out.append(note)
             except OSError:
                 continue
     return out
+
+
+def _corpus_sig(ns):
+    if not ns:
+        return None
+    sigs = []
+    for n in ns:
+        if n._sig is None:
+            return None
+        sigs.append((n.store, str(n.path), n._sig))
+    return tuple(sigs)
+
+
+def _cached_graph(ns):
+    """复用同一快照的 (nodes, adj, und),避免常驻会话每次调用重复建图。"""
+    sig = _corpus_sig(ns)
+    if sig is not None and sig in _GRAPH_CACHE:
+        return _GRAPH_CACHE[sig]
+    nodes, adj = build_graph(ns)
+    und = _undirected(adj)
+    if sig is not None:
+        if len(_GRAPH_CACHE) >= 4:
+            _GRAPH_CACHE.clear()
+        _GRAPH_CACHE[sig] = (nodes, adj, und)
+    return nodes, adj, und
 
 
 # ---------- 图:节点与带类型的边 ----------
@@ -334,9 +403,10 @@ def _lexical(ns, tok):
     def idf(df):
         return min(4.0, 0.8 + 1.6 * math.log10(n_notes / max(1, df)))
 
-    stoks = [{_ascii_token(token) for token in re.split(r"[^a-z0-9]+", n.slug.lower())} for n in ns]
+    stoks = [n.slug_tokens() for n in ns]
     metas = [(n.slug + " " + n.description).lower() for n in ns]
     lows = [n.lower() for n in ns]
+    phrase_df = {}
     w_slug, w_body, df_body, pat = {}, {}, {}, {}
     for t in list(words):
         plural = "s?" if _ascii_token(t + "s") == t else ""
@@ -367,8 +437,11 @@ def _lexical(ns, tok):
                 ev.append((2.0, "摘要含 %s" % t))
             if body_hit:
                 ev.append((w_body[t], "正文含 %s(仅 %d 篇提到)" % (t, df_body[t])))
-        for p in _phrases(q_cjk, _cjk_of(meta)):
-            df = sum(1 for m in metas if p in m)
+        for p in _phrases(q_cjk, n.meta_cjk()):
+            df = phrase_df.get(p)
+            if df is None:
+                df = sum(1 for m in metas if p in m)
+                phrase_df[p] = df
             rare = max(0.0, min(1.0, math.log10(n_notes / max(1, 3 * df))))
             ev.append((min(4.5, 0.9 * len(p) * rare), "摘要含「%s」" % p))
         bt = sum(1 for x in tri if x in low)
@@ -450,8 +523,7 @@ def recall(query, store="all", limit=6, min_score=3.5, hops=2, decay=0.6, expand
         {"folder": f, "seeds": c, "top_score": round(s, 2)}
         for f, (c, s) in sorted(folder_stats.items(), key=lambda kv: (-kv[1][1], -kv[1][0], kv[0]))
     ]
-    nodes, adj = build_graph(ns)
-    und = _undirected(adj)
+    nodes, adj, und = _cached_graph(ns)
     superseded_by = {}  # 被谁替代:dst <- [src...](边类型 supersedes)
     for src_, dst_edges in adj.items():
         for dst_, (t_, _w, _c) in dst_edges.items():
@@ -603,9 +675,11 @@ def split_facts(text):
     return facts[:40]
 
 
-def dedupe(facts, ns):
-    """逐句判断已知/新。字面级的重复检测:一句事实的 4-gram 有 85% 以上出现在
-    某段已有文字里,就算已知并记下出处。换了个说法的同一件事检不出来,那要靠语义向量。"""
+def _cached_dedupe_index(ns):
+    """复用同一 vault 快照的 4-gram 倒排索引,常驻会话连续写入无需全库重建。"""
+    sig = _corpus_sig(ns)
+    if sig is not None and sig in _DEDUPE_CACHE:
+        return _DEDUPE_CACHE[sig]
     inv, owners = {}, []
     for n in ns:
         if n.store != "vault" or n.folder not in FOLDERS:
@@ -617,7 +691,22 @@ def dedupe(facts, ns):
             idx = len(owners)
             owners.append(n)
             for g in _grams(p):
-                inv.setdefault(g, set()).add(idx)
+                s = inv.get(g)
+                if s is None:
+                    inv[g] = {idx}
+                else:
+                    s.add(idx)
+    if sig is not None:
+        if len(_DEDUPE_CACHE) >= 2:
+            _DEDUPE_CACHE.clear()
+        _DEDUPE_CACHE[sig] = (inv, owners)
+    return inv, owners
+
+
+def dedupe(facts, ns):
+    """逐句判断已知/新。字面级的重复检测:一句事实的 4-gram 有 85% 以上出现在
+    某段已有文字里,就算已知并记下出处。换了个说法的同一件事检不出来,那要靠语义向量。"""
+    inv, owners = _cached_dedupe_index(ns)
     judged = []
     for f in facts:
         gs = _grams(_norm(f))
@@ -740,6 +829,11 @@ def rebuild_index():
 def _write(path, text):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
+    p_str = str(path)
+    for k in [k for k in _NOTE_CACHE if k[1] == p_str]:
+        _NOTE_CACHE.pop(k, None)
+    _GRAPH_CACHE.clear()
+    _DEDUPE_CACHE.clear()
 
 
 def remember(text, title, description, folder, source="memory-engine", heading=None,
@@ -822,7 +916,7 @@ def distill(store="vault"):
     ns = notes(store)
     sess = [n for n in ns if n.store == "vault" and n.folder == "Sessions"]
     upper = {n.key for n in ns if n.store == "vault" and n.folder in FOLDERS and n.folder != "Sessions"}
-    _, adj = build_graph(ns)
+    _, adj, _ = _cached_graph(ns)
     promoted = set()
     for src, dst_edges in adj.items():
         if src in upper:
@@ -939,12 +1033,16 @@ def _note_outline(lines):
     return headings, preview
 
 
-def _format_note_l0_l1(rp, text, store_name, level):
+def _format_note_l0_l1(rp, text, store_name, level, ns=None, note=None):
     """按 OpenViking L0/L1 渐进加载口径,确定性生成单篇笔记的抽象(L0)或概览(L1)。"""
     lines = text.split("\n")
-    note = Note(store_name, rp, text)
-    ns = notes(store_name)
-    nodes, adj = build_graph(ns)
+    if note is None:
+        note = Note(store_name, rp, text)
+    nodes, adj = {}, {}
+    if level == "L1" or note.superseded():
+        if ns is None:
+            ns = notes(store_name)
+        nodes, adj, _ = _cached_graph(ns)
     superseded_by = [
         nodes[src].slug
         for src, edges in adj.items()
@@ -1011,12 +1109,25 @@ def read(path, start_line=1, end_line=200, store="vault", level="L2"):
     lvl = (level or "L2").strip().upper()
     if lvl not in ("L0", "L1", "L2"):
         raise ValueError("level 需为 L0 / L1 / L2 之一,收到: %r" % level)
-    rp = resolve_read(path, store)
+    ns = None
+    note = None
+    p = pathlib.Path(path).expanduser()
+    if not p.is_absolute() and "/" not in path and not path.endswith(".md"):
+        if store not in DEFAULT_ROOTS:
+            raise ValueError("按相对路径或 slug 读取时需指定 store(vault / study)")
+        ns = notes(store)
+        note = _find_unique(ns, path)
+        rp = note.path.resolve()
+        # 仍走路径白名单校验
+        resolve_read(str(rp), store)
+    else:
+        rp = resolve_read(path, store)
     if not rp.is_file():
         return "not_found: %s" % path
-    text = rp.read_text(encoding="utf-8", errors="replace")
+    text = note.text if note is not None else rp.read_text(encoding="utf-8", errors="replace")
     if lvl in ("L0", "L1"):
-        return _format_note_l0_l1(rp, text, _store_of_path(rp), lvl)
+        store_name = note.store if note is not None else _store_of_path(rp)
+        return _format_note_l0_l1(rp, text, store_name, lvl, ns=ns if (ns and store_name == store) else None, note=note)
     lines = text.split("\n")
     start = max(1, int(start_line))
     end = min(len(lines), max(int(end_line), start), start + 399)
@@ -1065,8 +1176,7 @@ def overview(target="", store="vault"):
         if t.lower() in canon:
             fname = canon[t.lower()]
             ns = notes("vault")
-            _, adj = build_graph(ns)
-            und = _undirected(adj)
+            _, _, und = _cached_graph(ns)
             fnotes = [n for n in ns if n.folder == fname]
             summary = _folder_summary(fname, fnotes, und)
             summary["kind"] = "folder"
@@ -1086,8 +1196,7 @@ def overview(target="", store="vault"):
     if store == "study":
         return overview("study", store="study")
     ns = notes("vault")
-    _, adj = build_graph(ns)
-    und = _undirected(adj)
+    _, _, und = _cached_graph(ns)
     containers = []
     for fname in FOLDERS:
         fnotes = [n for n in ns if n.folder == fname]
