@@ -36,6 +36,11 @@ def _remember_text(r):
             "\n  - %s  (与 [[%s]] 重合 %d%%: %s)" % (
                 c["fact"], c["with"], round(c["overlap"] * 100), c.get("excerpt", ""))
             for c in r["possible_conflicts"]))
+    if r.get("warnings"):
+        lines.append("时间锚点提醒 %d 条:" % len(r["warnings"]) + "".join(
+            "\n  - %s  (%s)" % (w["fact"], w["hint"]) for w in r["warnings"]))
+    if r.get("time_anchored"):
+        lines.append("已自动补日期锚点:%d 条" % r["time_anchored"])
     if r.get("expires"):
         lines.append("有效期至:%s" % r["expires"])
     if r.get("links_added"):
@@ -74,18 +79,21 @@ def main(argv=None):
     p.add_argument("--until", default="", help="截止日期 YYYY-MM-DD(含)")
     p.add_argument("--source", default="", help="按来源子串过滤(如 Antigravity / Codex)")
     p.add_argument("--include-expired", dest="include_expired", action="store_true", help="包含已过期笔记(默认自动隐藏)")
+    p.add_argument("--max-chars", dest="max_chars", type=int, default=0, help="输出字符预算上限(0=不限制)")
     p.add_argument("--trace", action="store_true", help="输出可观测检索轨迹")
     p.add_argument("--json", action="store_true")
 
     p = sub.add_parser("overview", help="L1 目录或单篇笔记结构概览")
     p.add_argument("target", nargs="?", default="", help="留空看全库目录概览;可填目录名(如 Mistakes/study)或笔记 slug")
     p.add_argument("--store", default="vault")
+    p.add_argument("--max-chars", dest="max_chars", type=int, default=0, help="输出字符预算上限(0=不限制)")
     p.add_argument("--json", action="store_true")
 
     p = sub.add_parser("search", help="rg 全文检索")
     p.add_argument("query")
     p.add_argument("--limit", type=int, default=10)
     p.add_argument("--store", default="all")
+    p.add_argument("--max-chars", dest="max_chars", type=int, default=0, help="输出字符预算上限(0=不限制)")
 
     p = sub.add_parser("read", help="分层读取笔记(L0 摘要 / L1 结构概览 / L2 正文按行)")
     p.add_argument("path")
@@ -93,6 +101,7 @@ def main(argv=None):
     p.add_argument("--end", type=int, default=200)
     p.add_argument("--level", default="L2", help="L0(摘要) / L1(结构概览) / L2(正文,默认)")
     p.add_argument("--store", default="vault")
+    p.add_argument("--max-chars", dest="max_chars", type=int, default=0, help="输出字符预算上限(0=不限制)")
 
     p = sub.add_parser("remember", help="写一条记忆(自动去重)")
     p.add_argument("--title", required=True, help="英文短横线 slug,如 prefer-rg-for-search")
@@ -103,6 +112,7 @@ def main(argv=None):
     p.add_argument("--heading", help="新建笔记的一级标题,默认同 slug")
     p.add_argument("--append-to", dest="append_to", help="指定追加到哪篇笔记")
     p.add_argument("--expires", default="", help="可选有效期 YYYY-MM-DD(到期后 recall 默认软隐藏)")
+    p.add_argument("--anchor-time", dest="anchor_time", action="store_true", help="自动为未锚定日期的相对时间词(今天/昨天/本周等)补绝对日期")
     p.add_argument("--link", action="append", help='带类型的边 "目标slug:类型:说明",可重复')
     p.add_argument("--dry-run", dest="dry_run", action="store_true", help="只给方案不落盘")
     p.add_argument("--json", action="store_true")
@@ -134,19 +144,19 @@ def main(argv=None):
                          folder=args.folder or None, tag=args.tag or None,
                          since=args.since or None, until=args.until or None,
                          source=args.source or None, include_expired=args.include_expired)
-            print(json.dumps(r, ensure_ascii=False, indent=1) if args.json else e.format_recall(r, show_trace=args.trace))
+            print(json.dumps(r, ensure_ascii=False, indent=1) if args.json else e.format_recall(r, show_trace=args.trace, max_chars=args.max_chars))
         elif args.cmd == "overview":
             r = e.overview(args.target, store=args.store)
-            print(json.dumps(r, ensure_ascii=False, indent=1) if args.json else e.format_overview(r))
+            print(json.dumps(r, ensure_ascii=False, indent=1) if args.json else e.format_overview(r, max_chars=args.max_chars))
         elif args.cmd == "search":
-            print(e.search(args.query, store=args.store, limit=args.limit))
+            print(e.search(args.query, store=args.store, limit=args.limit, max_chars=args.max_chars))
         elif args.cmd == "read":
-            print(e.read(args.path, start_line=args.start, end_line=args.end, store=args.store, level=args.level))
+            print(e.read(args.path, start_line=args.start, end_line=args.end, store=args.store, level=args.level, max_chars=args.max_chars))
         elif args.cmd == "remember":
             text = args.text if args.text is not None else sys.stdin.read()
             r = e.remember(text, title=args.title, description=args.desc, folder=args.folder, source=args.source,
                            heading=args.heading, append_to=args.append_to, links=args.link,
-                           expires=args.expires or None, dry_run=args.dry_run)
+                           expires=args.expires or None, anchor_time=args.anchor_time, dry_run=args.dry_run)
             print(json.dumps(r, ensure_ascii=False, indent=1) if args.json else _remember_text(r))
         elif args.cmd == "link":
             r = e.link(args.src, args.dst, args.type, note=args.note, store=args.store, dry_run=args.dry_run)

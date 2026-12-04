@@ -846,5 +846,99 @@ class ReliabilityAndDoctorTests(_FixtureMixin, unittest.TestCase):
         self.assertNotIn("写回提醒", third)
 
 
+class RelativeTimeGuardTests(_FixtureMixin, unittest.TestCase):
+    """SimpleMem 启发的相对时间守门:未锚定绝对日期的相对词给 warnings,传 anchor_time 自动补绝对日期。"""
+
+    def setUp(self):
+        super().setUp()
+        e.root("vault").mkdir(parents=True, exist_ok=True)
+        (e.root("vault") / "Index.md").write_text("---\ntitle: Index\nupdated: 2026-12-04\n---\n\n## Sessions\n", encoding="utf-8")
+
+    def test_unanchored_relative_time_emits_warning_while_dated_fact_stays_clean(self):
+        with mock.patch.object(e, "_today", return_value="2026-12-04"):
+            r_warn = e.remember("昨天刚修完联调环境的认证问题。", "rel-warn", "相对时间测试", "Sessions")
+            self.assertEqual(len(r_warn["warnings"]), 1)
+            self.assertEqual(r_warn["warnings"][0]["type"], "relative_time")
+            self.assertIn("昨天", r_warn["warnings"][0]["terms"])
+
+            r_clean = e.remember("2026-12-03 昨天修完联调环境的认证问题。", "rel-clean", "已带日期", "Sessions")
+            self.assertEqual(r_clean["warnings"], [])
+
+    def test_anchor_time_resolves_day_offsets_and_annotates_ambiguous_spans(self):
+        with mock.patch.object(e, "_today", return_value="2026-12-04"):
+            r = e.remember(
+                "昨天完成接口联调。明天安排上线回归。本周重点盯性能指标。",
+                "rel-anchored", "自动补日期锚点测试", "Sessions", anchor_time=True,
+            )
+            self.assertEqual(r["warnings"], [])
+            self.assertEqual(r["time_anchored"], 3)
+            body = pathlib.Path(r["path"]).read_text(encoding="utf-8")
+            self.assertIn("昨天（2026-12-03）", body)
+            self.assertIn("明天（2026-12-05）", body)
+            self.assertIn("（记录于 2026-12-04）", body)
+
+    def test_cli_remember_warning_and_anchor_flag(self):
+        with mock.patch.object(e, "_today", return_value="2026-12-04"):
+            code, out = run_cli([
+                "remember", "--title", "cli-rel-warn", "--folder", "Sessions",
+                "--desc", "相对时间警告", "--text", "下周计划迁移测试库到新集群。",
+            ])
+            self.assertEqual(code, 0, out)
+            self.assertIn("时间锚点提醒", out)
+            code2, out2 = run_cli([
+                "remember", "--title", "cli-rel-anchor", "--folder", "Sessions",
+                "--desc", "自动锚定", "--anchor-time", "--text", "今天确认测试库切换窗口。",
+            ])
+            self.assertEqual(code2, 0, out2)
+            self.assertIn("已自动补日期锚点:1 条", out2)
+
+
+class OutputBudgetTests(_FixtureMixin, unittest.TestCase):
+    """Scroll / Context Folding 启发的统一输出字符预算 max_chars,防止记忆工具撑爆上下文。"""
+
+    def setUp(self):
+        super().setUp()
+        for i in range(4):
+            self.add_note(
+                "aurora-note-%02d" % i,
+                "Aurora 平台第 %d 号配置说明，用于测试输出预算截断行为" % i,
+                "\n".join("第 %d 行详细配置参数记录，Aurora 平台说明文本。" % j for j in range(1, 30)),
+                folder="Entities",
+            )
+        for i in range(12):
+            self.add_note("bg-other-%02d" % i, "无关背景笔记 %d" % i, "普通背景内容。", folder="Entities")
+
+    def test_truncate_output_respects_budget_and_line_boundaries(self):
+        r = e.recall("Aurora", store="vault", limit=6)
+        full = e.format_recall(r)
+        self.assertGreater(len(full), 300)
+        clipped = e.format_recall(r, max_chars=260)
+        self.assertLessEqual(len(clipped), 260)
+        self.assertIn("已按 max_chars=260 预算截断", clipped)
+
+        ov = e.format_overview(e.overview("Entities"), max_chars=220)
+        self.assertLessEqual(len(ov), 220)
+        self.assertIn("已按 max_chars=220 预算截断", ov)
+
+        rd = e.read("aurora-note-00", store="vault", level="L2", max_chars=240)
+        self.assertLessEqual(len(rd), 240)
+        self.assertIn("已按 max_chars=240 预算截断", rd)
+
+    def test_cli_max_chars_on_recall_overview_and_search(self):
+        code1, out1 = run_cli(["recall", "Aurora", "--store", "vault", "--max-chars", "240"])
+        self.assertEqual(code1, 0, out1)
+        self.assertLessEqual(len(out1.strip()), 240)
+        self.assertIn("已按 max_chars=240 预算截断", out1)
+
+        code2, out2 = run_cli(["overview", "Entities", "--max-chars", "200"])
+        self.assertEqual(code2, 0, out2)
+        self.assertLessEqual(len(out2.strip()), 200)
+
+        code3, out3 = run_cli(["search", "Aurora", "--store", "vault", "--max-chars", "220"])
+        self.assertEqual(code3, 0, out3)
+        self.assertLessEqual(len(out3.strip()), 220)
+        self.assertIn("已按 max_chars=220 预算截断", out3)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

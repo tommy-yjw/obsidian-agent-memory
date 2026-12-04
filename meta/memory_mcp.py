@@ -40,25 +40,26 @@ def _json(obj):
 
 
 @mcp.tool()
-def memory_search(query: str, store: str = "all", limit: int = 10) -> str:
-    """全文关键词检索(rg)。store: vault=主记忆库 / study=学习笔记库 / all。返回 文件:行号 + 命中行;拿到路径后用 memory_read 按行号展开。"""
-    return e.search(query, store, limit)
+def memory_search(query: str, store: str = "all", limit: int = 10, max_chars: int = 12000) -> str:
+    """全文关键词检索(rg)。store: vault=主记忆库 / study=学习笔记库 / all。max_chars 控制输出字符预算(默认 12000,0=不限)。返回 文件:行号 + 命中行;拿到路径后用 memory_read 按行号展开。"""
+    return e.search(query, store, limit, max_chars=max_chars)
 
 
 @mcp.tool()
-def memory_read(path: str, start_line: int = 1, end_line: int = 200, store: str = "vault", level: str = "L2") -> str:
-    """分层读取一篇笔记。level: L0(一句话摘要)/L1(结构目录+要点+关联关系)/L2(按行读正文,默认 1-200 行,上限 400 行)。path 可为绝对路径、库内相对路径或 slug。"""
+def memory_read(path: str, start_line: int = 1, end_line: int = 200, store: str = "vault",
+                level: str = "L2", max_chars: int = 0) -> str:
+    """分层读取一篇笔记。level: L0(一句话摘要)/L1(结构目录+要点+关联关系)/L2(按行读正文,默认 1-200 行,上限 400 行)。max_chars 可选字符预算(0=不限)。path 可为绝对路径、库内相对路径或 slug。"""
     try:
-        return e.read(path, start_line, end_line, store, level=level)
+        return e.read(path, start_line, end_line, store, level=level, max_chars=max_chars)
     except ValueError as ex:
         return "error: %s" % ex
 
 
 @mcp.tool()
-def memory_overview(target: str = "", store: str = "vault") -> str:
-    """按需生成的 L1 目录或笔记结构概览(零 LLM 确定性计算)。target 留空看全库五目录概览;填目录名(Entities/Patterns/Mistakes/Decisions/Sessions/study)看单目录概览;填 slug 看单篇 L1 概览。"""
+def memory_overview(target: str = "", store: str = "vault", max_chars: int = 12000) -> str:
+    """按需生成的 L1 目录或笔记结构概览(零 LLM 确定性计算)。target 留空看全库五目录概览;填目录名(Entities/Patterns/Mistakes/Decisions/Sessions/study)看单目录概览;填 slug 看单篇 L1 概览。max_chars 默认 12000 防上下文膨胀。"""
     try:
-        return e.format_overview(e.overview(target, store=store))
+        return e.format_overview(e.overview(target, store=store), max_chars=max_chars)
     except ValueError as ex:
         return "error: %s" % ex
 
@@ -66,14 +67,15 @@ def memory_overview(target: str = "", store: str = "vault") -> str:
 @mcp.tool()
 def memory_recall(query: str, store: str = "all", limit: int = 6, folder: str = "",
                   tag: str = "", since: str = "", until: str = "", source: str = "",
-                  include_expired: bool = False, trace: bool = False) -> str:
-    """按问题召回相关记忆:词面匹配打分,再沿笔记间的链接扩散;支持 folder/tag/since/until/source 元数据过滤与软过期隐藏,trace=True 输出白盒检索轨迹。回答涉及用户偏好、项目事实、过往决定、踩坑经验之前先调用。"""
+                  include_expired: bool = False, trace: bool = False, max_chars: int = 12000) -> str:
+    """按问题召回相关记忆:词面匹配打分,再沿笔记间的链接扩散;支持 folder/tag/since/until/source 元数据过滤与软过期隐藏,trace=True 输出白盒检索轨迹,max_chars 默认 12000 防止上下文溢出。回答涉及用户偏好、项目事实、过往决定、踩坑经验之前先调用。"""
     try:
         return e.format_recall(
             e.recall(query, store, limit, folder=folder or None, tag=tag or None,
                      since=since or None, until=until or None, source=source or None,
                      include_expired=include_expired),
             show_trace=trace,
+            max_chars=max_chars,
         )
     except ValueError as ex:
         return "error: %s" % ex
@@ -82,14 +84,15 @@ def memory_recall(query: str, store: str = "all", limit: int = 6, folder: str = 
 @mcp.tool()
 def memory_remember(title: str, folder: str, description: str, text: str, source: str = "mcp",
                     append_to: str = "", links: Optional[List[str]] = None,
-                    expires: str = "", dry_run: bool = False) -> str:
-    """写一条记忆。自动去重并提示疑似口径冲突(30%~84%重合);支持 expires=YYYY-MM-DD 软过期;写完重建索引。
+                    expires: str = "", anchor_time: bool = False, dry_run: bool = False) -> str:
+    """写一条记忆。自动去重、提示疑似口径冲突(30%~84%重合)并检测未锚定绝对日期的相对时间词(warnings);支持 expires=YYYY-MM-DD 软过期与 anchor_time=True 自动补日期锚点;写完重建索引。
     title=英文短横线 slug;folder=Entities/Patterns/Mistakes/Decisions/Sessions 之一;description=一句话说明;
     text=记忆内容,一句一条;append_to=指定追加到哪篇笔记;links=带类型的边,写法 "目标slug:类型:说明";
-    expires=可选有效期 YYYY-MM-DD;dry_run=True 只给方案不落盘。返回回执。"""
+    expires=可选有效期 YYYY-MM-DD;anchor_time=True 自动补绝对日期;dry_run=True 只给方案不落盘。返回回执。"""
     try:
         r = e.remember(text, title=title, description=description, folder=folder, source=source,
-                       append_to=append_to or None, links=links, expires=expires or None, dry_run=dry_run)
+                       append_to=append_to or None, links=links, expires=expires or None,
+                       anchor_time=anchor_time, dry_run=dry_run)
     except ValueError as ex:
         return "error: %s" % ex
     return _json(r)
