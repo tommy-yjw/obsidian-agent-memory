@@ -784,5 +784,67 @@ class MetadataFilterTests(_FixtureMixin, unittest.TestCase):
         self.assertIn("过滤:", out)
 
 
+class ReliabilityAndDoctorTests(_FixtureMixin, unittest.TestCase):
+    """跨目录防串台、原子写无残留、doctor 健康巡检与钩子同会话去重/长文防误触。"""
+
+    def setUp(self):
+        super().setUp()
+        e.root("vault").mkdir(parents=True, exist_ok=True)
+        (e.root("vault") / "Index.md").write_text("---\ntitle: Index\nupdated: 2026-12-04\n---\n\n## Entities\n", encoding="utf-8")
+
+    def test_known_fact_in_different_folder_does_not_misappend(self):
+        shared = "插件可在 Customizations 页面一键启停管理。"
+        e.remember(shared, "decision-adr", "接入决策", "Decisions")
+        r = e.remember(shared + "插件采用独立进程运行，互不干扰。", "entity-layer", "分层实体", "Entities")
+        self.assertEqual(r["action"], "created", "不同目录不应静默串台追加到 Decisions")
+        self.assertTrue(r["path"].endswith("Entities/entity-layer.md"))
+
+    def test_atomic_write_leaves_no_temp_files(self):
+        e.remember("这是一条测试原子写入不留临时文件的记录。", "atomic-check", "原子写测试", "Patterns")
+        leftovers = list(e.root("vault").rglob("*.tmp"))
+        self.assertEqual(leftovers, [])
+
+    def test_doctor_reports_broken_links_expired_missing_fm_and_orphans(self):
+        e.remember("测试过期笔记内容，指向 [[no-such-target]]。", "expired-broken", "带断链的过期笔记", "Sessions", expires="2020-01-01")
+        # 手工放一篇缺 description 与 date 的孤岛笔记
+        p = e.root("vault") / "Entities" / "orphan-bad-fm.md"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("---\ntitle: orphan-bad-fm\n---\n\n无外链无日期无摘要。\n", encoding="utf-8")
+        r = e.doctor("vault")
+        self.assertEqual([(b["from"], b["missing"]) for b in r["broken_links"]], [("expired-broken", "no-such-target")])
+        self.assertEqual([x["slug"] for x in r["expired"]], ["expired-broken"])
+        self.assertEqual([o["slug"] for o in r["orphans"]], ["orphan-bad-fm"])
+        miss_map = {m["slug"]: set(m["missing"]) for m in r["missing_frontmatter"]}
+        self.assertEqual(miss_map["orphan-bad-fm"], {"description", "folder", "date"})
+        code, out = run_cli(["doctor", "--store", "vault"])
+        self.assertEqual(code, 0, out)
+        self.assertIn("记忆库健康巡检", out)
+        self.assertIn("缺失 [[no-such-target]]", out)
+
+    def test_hook_dedups_injected_slugs_within_session_and_skips_long_nudge(self):
+        self.add_note("nebula-ops", "Nebulakit 运维部署约定", "Nebulakit 服务部署与回滚规范。", folder="Patterns")
+        hint_log = str(self.fixture / "hints.log")
+
+        def run_remind(payload_dict):
+            out = io.StringIO()
+            with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload_dict, ensure_ascii=False))), \
+                    mock.patch.object(sys, "argv", ["memory_hook.py", "remind"]), \
+                    mock.patch.object(memory_hook, "HINT_LOG", hint_log), \
+                    contextlib.redirect_stdout(out):
+                memory_hook.main()
+            return out.getvalue()
+
+        # 同会话第 1 轮命中注入
+        first = run_remind({"session_id": "s-dedup", "prompt": "Nebulakit 怎么部署"})
+        self.assertIn("[[nebula-ops]]", first)
+        # 同会话第 2 轮相同命中应被过滤，避免重复烧上下文 token
+        second = run_remind({"session_id": "s-dedup", "prompt": "Nebulakit 回滚怎么操作"})
+        self.assertEqual(second, "")
+        # 超长提示词(>600字)即使带「以后」「记住」也不触发写回提醒
+        long_prompt = "以后记住默认统一处理：" + ("这是一段很长的定时任务或粘贴文本内容。" * 40)
+        third = run_remind({"session_id": "s-long", "prompt": long_prompt})
+        self.assertNotIn("写回提醒", third)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

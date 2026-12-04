@@ -24,6 +24,7 @@ import pathlib
 import re
 import subprocess
 import sys
+import tempfile
 from collections import Counter
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -930,8 +931,25 @@ def rebuild_index():
 
 
 def _write(path, text):
+    """原子写入:先写同目录临时文件再 os.replace,避免多 Agent 并发写残。"""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=str(path.parent),
+            prefix=".%s." % path.name, suffix=".tmp", delete=False,
+        ) as f:
+            tmp_path = f.name
+            f.write(text)
+            f.flush()
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
     p_str = str(path)
     for k in [k for k in _NOTE_CACHE if k[1] == p_str]:
         _NOTE_CACHE.pop(k, None)
@@ -997,7 +1015,9 @@ def remember(text, title, description, folder, source="memory-engine", heading=N
     elif slug in by_slug:
         target = by_slug[slug]  # 同名笔记已存在 → 追加,不覆盖
     elif known:
-        target = by_slug.get(Counter(k["in"] for k in known if k["in"]).most_common(1)[0][0])
+        cand = by_slug.get(Counter(k["in"] for k in known if k["in"]).most_common(1)[0][0])
+        if cand is not None and cand.folder == folder:
+            target = cand  # 仅在同目录时自动归并追加;跨目录新建不静默串台
     date = _today()
     block = "\n".join("- " + f for f in new)
     if target is not None:
@@ -1396,6 +1416,104 @@ def format_overview(r):
         lines.append("")
         lines.append("## study（学习笔记库，%d 篇）" % r["study"]["total"])
         lines.append("- 路径: %s（用 overview study 查看明细）" % r["study"]["root"])
+    return "\n".join(lines)
+
+
+def doctor(store="vault"):
+    """记忆库确定性健康巡检:查断链、已过期、已失效、缺必填 frontmatter、孤岛笔记与待提炼 Sessions。"""
+    ns_v = notes("vault")
+    ns_all = ns_v + (notes("study") if store == "all" and root("study").is_dir() else [])
+    formal = [n for n in ns_v if n.folder in FOLDERS]
+    valid_slugs = {n.slug for n in ns_all}
+    _, adj, und = _cached_graph(ns_all)
+    today = _today()
+    broken_links = []
+    seen_broken = set()
+    ignore_stems = {"看板", "记忆看板", "Index", "index", "CLAUDE", "AGENTS"}
+    for n in formal:
+        refs = []
+        for rel in parse_relations(n.fm):
+            refs.append(rel.get("to", "").strip("[]"))
+        for m in WIKILINK.finditer(n.body):
+            refs.append(m.group(1))
+        for raw in refs:
+            ref = raw.split("|")[0].split("#")[0].strip()
+            if not ref or ref.startswith(("http://", "https://", "<")) or ">" in ref:
+                continue
+            stem = pathlib.PurePosixPath(ref).stem
+            if stem and stem not in valid_slugs and stem not in ignore_stems:
+                pair = (n.slug, stem)
+                if pair not in seen_broken:
+                    seen_broken.add(pair)
+                    broken_links.append({"from": n.slug, "folder": n.folder, "missing": stem})
+    expired = [
+        {"slug": n.slug, "folder": n.folder, "expires": n.expires()}
+        for n in formal if n.expired(today)
+    ]
+    superseded = [
+        {"slug": n.slug, "folder": n.folder}
+        for n in formal if n.superseded()
+    ]
+    missing_fm = []
+    for n in formal:
+        miss = []
+        if not n.description.strip():
+            miss.append("description")
+        if not fm_scalar(n.fm, "folder"):
+            miss.append("folder")
+        if not n.date():
+            miss.append("date")
+        if miss:
+            missing_fm.append({"slug": n.slug, "folder": n.folder, "missing": miss})
+    orphans = [
+        {"slug": n.slug, "folder": n.folder}
+        for n in formal if len(und.get(n.key, {})) == 0 and not n.superseded() and not n.expired(today)
+    ]
+    pending_distill = distill("vault")["pending"]
+    return {
+        "root": str(root("vault")),
+        "total": len(formal),
+        "broken_links": broken_links,
+        "expired": expired,
+        "superseded": superseded,
+        "missing_frontmatter": missing_fm,
+        "orphans": orphans,
+        "pending_distill": pending_distill,
+    }
+
+
+def format_doctor(r):
+    lines = [
+        "# 记忆库健康巡检 (%s) — 共 %d 篇正式记忆" % (r["root"], r["total"]),
+        "- 断链: %d | 已过期: %d | 已失效(superseded): %d | 缺必填 frontmatter: %d | 孤岛笔记: %d | 待提炼 Sessions: %d" % (
+            len(r["broken_links"]), len(r["expired"]), len(r["superseded"]),
+            len(r["missing_frontmatter"]), len(r["orphans"]), len(r["pending_distill"])),
+    ]
+    if r["broken_links"]:
+        lines.append("")
+        lines.append("## 断链（前 15 条）")
+        for b in r["broken_links"][:15]:
+            lines.append("- [[%s]] (%s) → 缺失 [[%s]]" % (b["from"], b["folder"], b["missing"]))
+    if r["expired"]:
+        lines.append("")
+        lines.append("## 已过期笔记")
+        for x in r["expired"][:15]:
+            lines.append("- [[%s]] (%s) — expires: %s" % (x["slug"], x["folder"], x["expires"]))
+    if r["missing_frontmatter"]:
+        lines.append("")
+        lines.append("## 缺必填 frontmatter（前 15 条）")
+        for m in r["missing_frontmatter"][:15]:
+            lines.append("- [[%s]] (%s) — 缺 %s" % (m["slug"], m["folder"], ", ".join(m["missing"])))
+    if r["orphans"]:
+        lines.append("")
+        lines.append("## 孤岛笔记（零入出边，前 15 条）")
+        for o in r["orphans"][:15]:
+            lines.append("- [[%s]] (%s)" % (o["slug"], o["folder"]))
+    if r["pending_distill"]:
+        lines.append("")
+        lines.append("## 待提炼 Sessions")
+        for p in r["pending_distill"][:10]:
+            lines.append("- %s [[%s]] — %s" % (p["date"] or "无日期", p["slug"], p["description"]))
     return "\n".join(lines)
 
 

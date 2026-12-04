@@ -8,9 +8,11 @@
 - 排序:CJK 开头在前,其余按 casefold
 """
 import datetime
+import os
 import pathlib
 import re
 import sys
+import tempfile
 
 VAULT = pathlib.Path(__file__).resolve().parent.parent
 SECTIONS = [
@@ -111,7 +113,24 @@ def main():
         for slug, desc in items:
             out.append(f"- [[{slug}]] — {desc}")
         out.append("")
-    idx.write_text("\n".join(out).rstrip("\n") + "\n", encoding="utf-8")
+    content = "\n".join(out).rstrip("\n") + "\n"
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=str(idx.parent),
+            prefix=".Index.md.", suffix=".tmp", delete=False,
+        ) as f:
+            tmp_path = f.name
+            f.write(content)
+            f.flush()
+        os.replace(tmp_path, idx)
+        tmp_path = None
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
     print(f"Index.md rebuilt: {total} 条 |", ", ".join(f"{k}={v}" for k, v in counts.items()))
 
 if __name__ == "__main__":

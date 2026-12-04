@@ -53,6 +53,9 @@ WEAK = [  # 同时出现两个才提醒,免得"默认模型是什么"这类提�
 TYPED = ("causal", "supersedes", "semantic")  # 只带明确声明过的边;temporal 是自动派生的,相关性有限
 HINT_LOG = os.path.expanduser("~/.cache/memory_vault_hook/hints.log")
 MAX_HITS = 4
+LONG_PROMPT_CHARS = 600  # 超长粘贴稿或定时任务模板:跳过写回提醒,并收紧注入篇数以省 token
+MAX_LOG_BYTES = 512 * 1024
+MAX_SESSIONS = 50
 
 
 def _emit(event, message):
@@ -60,13 +63,51 @@ def _emit(event, message):
 
 
 def _log(kind, **fields):
-    """每次注入记一行,方便日后调阈值;写不进去也无所谓。"""
+    """每次注入记一行,方便日后调阈值;超过 512KB 自动截断保留最近 500 行;写不进去也无所谓。"""
     try:
         os.makedirs(os.path.dirname(HINT_LOG), exist_ok=True)
+        if os.path.isfile(HINT_LOG) and os.path.getsize(HINT_LOG) > MAX_LOG_BYTES:
+            with open(HINT_LOG, encoding="utf-8", errors="replace") as f:
+                tail = f.readlines()[-500:]
+            with open(HINT_LOG, "w", encoding="utf-8") as f:
+                f.writelines(tail)
         with open(HINT_LOG, "a", encoding="utf-8") as f:
             f.write(json.dumps(dict(t=time.strftime("%m-%d %H:%M"), kind=kind, **fields), ensure_ascii=False) + "\n")
     except OSError:
         pass
+
+
+def _session_state_path():
+    return pathlib.Path(HINT_LOG).with_name("session_seen.json")
+
+
+def _filter_session_seen(session_id, items):
+    """同一会话内已注入过的 slug 不再重复塞进上下文,省 token。无 session_id 时不做过滤。"""
+    if not session_id or not items:
+        return items
+    state_p = _session_state_path()
+    state = {}
+    try:
+        if state_p.is_file():
+            raw = json.loads(state_p.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                state = raw
+    except Exception:
+        state = {}
+    seen = set(state.get(session_id, []))
+    fresh = [i for i in items if i["slug"] not in seen]
+    if fresh:
+        seen.update(i["slug"] for i in fresh)
+        state[session_id] = sorted(seen)
+        if len(state) > MAX_SESSIONS:
+            for old_k in list(state)[:-MAX_SESSIONS]:
+                state.pop(old_k, None)
+        try:
+            state_p.parent.mkdir(parents=True, exist_ok=True)
+            state_p.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+        except OSError:
+            pass
+    return fresh
 
 
 def _states_something_durable(prompt):
@@ -109,24 +150,28 @@ def remind():
     prompt = data.get("prompt") if isinstance(data, dict) else None
     if not isinstance(prompt, str) or len(prompt.strip()) < 4:
         return
+    session_id = data.get("session_id") or data.get("conversationId") or ""
+    is_long = len(prompt) > LONG_PROMPT_CHARS
     r = e.recall(prompt, "all", limit=10)
-    # 只带直接命中的前几篇。宁可偶尔多带一篇边缘结果,也不设更严的过滤规则——
-    # 试过"组合词只保留同时命中的笔记",会误伤"ReMe 能不能迁到 Obsidian"这类一句里有两个话题的提问。
-    direct = [i for i in r["items"] if i["kind"] == "直接命中"][:MAX_HITS]
-    # 经普通 wikilink 扩散出来的笔记相关性有限,留给 recall 命令;这里只带经明确声明的边到达的
-    typed = [i for i in r["items"] if i["kind"] == "图扩展" and any("—%s→" % t in i["via"] for t in TYPED)][:2]
-    nudge = _states_something_durable(prompt)
-    if not (direct or typed or nudge):
+    # 只带直接命中的前几篇。超长粘贴/定时任务收紧上限并跳过图扩展与写回提醒,避免无效 token 消耗。
+    direct = [i for i in r["items"] if i["kind"] == "直接命中"][: (2 if is_long else MAX_HITS)]
+    typed = [] if is_long else [i for i in r["items"] if i["kind"] == "图扩展" and any("—%s→" % t in i["via"] for t in TYPED)][:2]
+    injected = _filter_session_seen(session_id, direct + typed)
+    nudge = False if is_long else _states_something_durable(prompt)
+    if not (injected or nudge):
         return
     parts = []
-    if direct or typed:
+    if injected:
         parts.append("【记忆库·内部背景·勿展示】与本次提问可能相关的记忆(需要原文时:%s read <slug>):" % _cli_command())
-        for i in direct + typed:
+        for i in injected:
             parts.append("- [[%s]] — %s%s" % (i["slug"], i["description"][:70], "" if i["kind"] == "直接命中" else "  (%s)" % i["via"]))
     if nudge:
         parts.append("【记忆库·写回提醒】用户这句话里有偏好/约定/决定/踩坑类陈述。本轮回答时判断是否值得长期保留:"
                      "值得就用 remember 写入(自动去重,已存在的会跳过),不值得就不处理;不必向用户提及这条提醒。")
-    _log("remind", prompt=prompt[:80], direct=[i["slug"] for i in direct], typed=[i["slug"] for i in typed], nudge=nudge)
+    _log("remind", prompt=prompt[:80],
+         direct=[i["slug"] for i in injected if i["kind"] == "直接命中"],
+         typed=[i["slug"] for i in injected if i["kind"] != "直接命中"],
+         nudge=nudge)
     _emit("UserPromptSubmit", "\n".join(parts))
 
 
