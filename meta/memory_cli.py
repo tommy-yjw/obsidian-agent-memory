@@ -31,6 +31,13 @@ def _remember_text(r):
     if r["already_known"]:
         lines.append("已存在、跳过 %d 条:" % len(r["already_known"]) + "".join(
             "\n  - %s  (见 [[%s]],重合 %d%%)" % (k["fact"], k["in"], round(k["overlap"] * 100)) for k in r["already_known"]))
+    if r.get("possible_conflicts"):
+        lines.append("疑似口径冲突/更新 %d 条(请判断追加修正或 link supersedes):" % len(r["possible_conflicts"]) + "".join(
+            "\n  - %s  (与 [[%s]] 重合 %d%%: %s)" % (
+                c["fact"], c["with"], round(c["overlap"] * 100), c.get("excerpt", ""))
+            for c in r["possible_conflicts"]))
+    if r.get("expires"):
+        lines.append("有效期至:%s" % r["expires"])
     if r.get("links_added"):
         lines.append("带类型的边:%d 条" % r["links_added"])
     if r.get("neighbors"):
@@ -62,6 +69,11 @@ def main(argv=None):
     p.add_argument("--limit", type=int, default=6)
     p.add_argument("--store", default="all")
     p.add_argument("--folder", default="", help="限定目录(如 Mistakes 或 Patterns,Mistakes)")
+    p.add_argument("--tag", default="", help="按标签过滤(可逗号分隔多标签 OR 匹配)")
+    p.add_argument("--since", default="", help="起始日期 YYYY-MM-DD(含)")
+    p.add_argument("--until", default="", help="截止日期 YYYY-MM-DD(含)")
+    p.add_argument("--source", default="", help="按来源子串过滤(如 Antigravity / Codex)")
+    p.add_argument("--include-expired", dest="include_expired", action="store_true", help="包含已过期笔记(默认自动隐藏)")
     p.add_argument("--trace", action="store_true", help="输出可观测检索轨迹")
     p.add_argument("--json", action="store_true")
 
@@ -90,6 +102,7 @@ def main(argv=None):
     p.add_argument("--source", default="memory-cli", help="来源,如 zcode 会话")
     p.add_argument("--heading", help="新建笔记的一级标题,默认同 slug")
     p.add_argument("--append-to", dest="append_to", help="指定追加到哪篇笔记")
+    p.add_argument("--expires", default="", help="可选有效期 YYYY-MM-DD(到期后 recall 默认软隐藏)")
     p.add_argument("--link", action="append", help='带类型的边 "目标slug:类型:说明",可重复')
     p.add_argument("--dry-run", dest="dry_run", action="store_true", help="只给方案不落盘")
     p.add_argument("--json", action="store_true")
@@ -113,7 +126,10 @@ def main(argv=None):
     args = ap.parse_args(argv)
     try:
         if args.cmd == "recall":
-            r = e.recall(args.query, store=args.store, limit=args.limit, folder=args.folder or None)
+            r = e.recall(args.query, store=args.store, limit=args.limit,
+                         folder=args.folder or None, tag=args.tag or None,
+                         since=args.since or None, until=args.until or None,
+                         source=args.source or None, include_expired=args.include_expired)
             print(json.dumps(r, ensure_ascii=False, indent=1) if args.json else e.format_recall(r, show_trace=args.trace))
         elif args.cmd == "overview":
             r = e.overview(args.target, store=args.store)
@@ -125,7 +141,8 @@ def main(argv=None):
         elif args.cmd == "remember":
             text = args.text if args.text is not None else sys.stdin.read()
             r = e.remember(text, title=args.title, description=args.desc, folder=args.folder, source=args.source,
-                           heading=args.heading, append_to=args.append_to, links=args.link, dry_run=args.dry_run)
+                           heading=args.heading, append_to=args.append_to, links=args.link,
+                           expires=args.expires or None, dry_run=args.dry_run)
             print(json.dumps(r, ensure_ascii=False, indent=1) if args.json else _remember_text(r))
         elif args.cmd == "link":
             r = e.link(args.src, args.dst, args.type, note=args.note, store=args.store, dry_run=args.dry_run)

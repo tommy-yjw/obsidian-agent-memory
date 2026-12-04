@@ -14,7 +14,7 @@ Markdown 文件是唯一事实源;一个只用标准库的 Python 引擎提供 `
 
 **零常驻服务、零 API key、零第三方依赖**——记忆始终是你可以直接读、改、备份、迁移的普通笔记。
 
-设计取舍的完整记录见 [DESIGN.md](DESIGN.md)。方法论综合了 ReMe、TencentDB Agent Memory、mnemon、Graphiti、Letta、A-MEM、OpenViking 七家经验(见[站在巨人的肩膀上](#站在巨人的肩膀上)),实现是独立的,约 1800 行 Python。
+设计取舍的完整记录见 [DESIGN.md](DESIGN.md)。方法论综合了 ReMe、TencentDB Agent Memory、mnemon、Graphiti、Letta、A-MEM、OpenViking、Mem0 八家经验(见[站在巨人的肩膀上](#站在巨人的肩膀上)),实现是独立的,约 1900 行 Python。
 
 ## 为什么
 
@@ -63,9 +63,9 @@ Agent 跨会话失忆;市面方案大致分四种模式(逐项对比见 [DESIGN.
 
 | 原语 | 做什么 | 判断谁做 |
 |---|---|---|
-| `recall "问题"` | 词面匹配(罕见度加权)打分,沿带类型的边扩散两跳,RRF 融合;每篇带依据、命中词、到达路径;支持 `--folder` 目录限定与 `--trace` 白盒检索轨迹;失效笔记降权并标注替代者 | 代码算分,agent 决定用不用 |
+| `recall "问题"` | 词面匹配(罕见度加权)打分,沿带类型的边扩散两跳,RRF 融合;每篇带依据、命中词、到达路径;支持 `--folder / --tag / --since / --until / --source` 过滤、`--include-expired` 与 `--trace` 白盒检索轨迹;失效/过期笔记降权或默认隐藏 | 代码算分,agent 决定用不用 |
 | `overview [目录或slug]` | 确定性按需生成 L1 目录语义容器概览(各目录篇数/失效数/高频标签/枢纽节点/最近更新)或单篇 L1 结构目录;配合 `read --level L0\|L1\|L2` 实现渐进加载,零 LLM 成本且永不漂移 | 代码汇总结构,agent 按需下钻 L2 |
-| `remember --title --folder --desc --text` | 逐句 4-gram 去重(已知跳过并报出处);新事实追加到所属笔记或新建;补 frontmatter;重建索引;回执附"近邻提醒"(可能值得 link 的既有笔记) | LLM 写内容,代码去重落盘 |
+| `remember --title --folder --desc --text` | 逐句 4-gram 去重(≥85% 已知跳过,30%–84% 提示疑似口径冲突);支持 `--expires YYYY-MM-DD` 软过期;新事实追加到所属笔记或新建;补 frontmatter;重建索引;回执附"近邻提醒" | LLM 写内容,代码去重落盘 |
 | `link A B <类型> "为什么"` | 记带类型的边(entity / causal / temporal / semantic / supersedes);supersedes 联动旧笔记失效标注 | LLM 判断关系,代码写入 |
 | `distill` | 列出待提炼的 Sessions 原始证据 | 代码检测,LLM 或人提炼 |
 
@@ -100,6 +100,7 @@ $ python3 meta/memory_cli.py remember --title prefer-rg-for-search --folder Patt
 | [Letta](https://github.com/letta-ai/letta) | 核心记忆块(常驻集合数据化)、后台整理 | 常驻清单 = 一篇 Markdown;后台整理 = 定时回顾任务 |
 | [A-MEM](https://arxiv.org/abs/2502.12102) | 新记忆触发邻居重组 | remember 回执附近邻提醒;建不建边仍由 LLM 或人决定 |
 | [OpenViking](https://github.com/volcengine/OpenViking) | L0/L1/L2 渐进上下文加载、目录语义容器、路径限定检索与可观测检索轨迹 | 不用常驻服务和异步 LLM 边车队列(避开去重碎片与滞后);用纯确定性 `read --level L0\|L1\|L2`、`overview` 与 `recall --folder/--trace` 实时计算、零漂移 |
+| [Mem0](https://github.com/mem0ai/mem0) | `expiration_date` 软过期、写时冲突裁决(`ADD/UPDATE/NOOP`)与元数据/时间窗过滤 | 不用向量+图数据库和后台全量 LLM 抽取(避开垃圾碎片);落为 `expires` frontmatter 软隐藏、`remember` 中度重合冲突候选提示与 `recall --tag/--since/--until/--source` |
 
 ## 快速开始
 
@@ -150,7 +151,7 @@ export MEMORY_VAULT_ROOT=/path/to/your/vault
 ## 性能与测试
 
 - **纯 Python 性能**(无外部依赖、不落盘缓存):引擎内置按文件 `(mtime_ns, ctime_ns, size, ino)` 失效的进程内内存缓存(覆盖 `Note`、图谱与去重 4-gram 倒排)和 `_lexical` 子串预过滤。在约 150 篇 / 1 MB 的真实个人库上实测,常驻 MCP 会话单次 `recall` 约 **3–6 ms**、`overview` 约 **1.4 ms**、`read --level L1` 约 **0.9 ms**、`dedupe` 约 **0.7 ms**(短命 CLI 端到端约 40–70 ms)。
-- **53 项回归测试**:固定样例覆盖多词召回、英文单复数、五类关系、Codex 钩子协议,以及 L0/L1/L2 分层读取、目录概览、目录限定检索、白盒检索轨迹与进程内 stat 缓存失效;写操作打在临时样例或副本上,不碰真库。依赖真实语料的效果校准在开源检出里**自动跳过**(样例库中 30 项通过、23 项跳过)。
+- **59 项回归测试**:固定样例覆盖多词召回、英文单复数、五类关系、Codex 钩子协议,以及 L0/L1/L2 分层读取、目录概览、目录/元数据过滤、白盒检索轨迹、软过期、冲突候选提示与进程内 stat 缓存失效;写操作打在临时样例或副本上,不碰真库。依赖真实语料的效果校准在开源检出里**自动跳过**(样例库中 36 项通过、23 项跳过)。
 
 ## 已知边界(何时该换更强的方案)
 

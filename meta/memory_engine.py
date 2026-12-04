@@ -125,9 +125,22 @@ def parse_tags(fm):
     return out
 
 
+def _parse_iso_date(val, label):
+    s = (val or "").strip()
+    if not s:
+        return ""
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        raise ValueError("%s 需为 YYYY-MM-DD 日期格式,收到: %r" % (label, val))
+    try:
+        datetime.date.fromisoformat(s)
+    except ValueError:
+        raise ValueError("%s 不是合法日期: %r" % (label, val))
+    return s
+
+
 class Note:
     __slots__ = ("store", "path", "text", "fm", "body", "slug", "title", "description",
-                 "_lower", "_date", "_tags", "_stoks", "_meta_cjk", "_superseded", "_sig")
+                 "_lower", "_date", "_tags", "_source", "_expires", "_stoks", "_meta_cjk", "_superseded", "_sig")
 
     def __init__(self, store, path, text, sig=None):
         self.store = store
@@ -141,6 +154,8 @@ class Note:
         self._lower = None
         self._date = None
         self._tags = None
+        self._source = None
+        self._expires = None
         self._stoks = None
         self._meta_cjk = None
         self._superseded = None
@@ -165,6 +180,23 @@ class Note:
             m = _DATE.search(self.slug) or _DATE.search(fm_scalar(self.fm, "created", "migrated", "updated", "date") or "")
             self._date = m.group(1) if m else ""
         return self._date
+
+    def source(self):
+        if self._source is None:
+            self._source = fm_scalar(self.fm, "source") or ""
+        return self._source
+
+    def expires(self):
+        """可选有效期(YYYY-MM-DD,借鉴 Mem0 expiration_date);空字符串表示永不过期。"""
+        if self._expires is None:
+            raw = fm_scalar(self.fm, "expires", "expiration_date") or ""
+            m = re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw.strip())
+            self._expires = m.group(0) if m else ""
+        return self._expires
+
+    def expired(self, today=None):
+        exp = self.expires()
+        return bool(exp and exp < (today or _today()))
 
     def superseded(self):
         """frontmatter 标了 status: superseded 即失效旧结论(Graphiti 式"失效而非删除")。"""
@@ -474,19 +506,48 @@ def _parse_folders(folder):
     return out or None
 
 
-def recall(query, store="all", limit=6, min_score=3.5, hops=2, decay=0.6, expand_seeds=4, folder=None):
+def _parse_tags_filter(tag):
+    if not tag:
+        return None
+    raw = [tag] if isinstance(tag, str) else list(tag)
+    out = {item.strip().lower() for part in raw for item in str(part).split(",") if item.strip()}
+    return out or None
+
+
+def recall(query, store="all", limit=6, min_score=3.5, hops=2, decay=0.6, expand_seeds=4,
+           folder=None, tag=None, since=None, until=None, source=None, include_expired=False):
     """图遍历 + 词面匹配,两份排名用 RRF 融合。过不了门槛的不算种子。
     通过条件:总分 ≥ min_score,且有一条强证据(权重 ≥ 2.5),或命中多个查询词并有
     一条中等证据(权重 ≥ 2)。多个话题可以共同支持相关性,单个泛词仍不能靠堆分过关。
-    支持 folder 目录限定(借鉴 OpenViking 路径收敛)并返回可观测检索轨迹 trace。"""
+    支持 folder/tag/since/until/source 元数据过滤与软过期隐藏(借鉴 OpenViking + Mem0),并返回白盒检索轨迹 trace。"""
     allowed_folders = _parse_folders(folder)
+    wanted_tags = _parse_tags_filter(tag)
+    since_d = _parse_iso_date(since, "since")
+    until_d = _parse_iso_date(until, "until")
+    if since_d and until_d and since_d > until_d:
+        raise ValueError("since (%s) 不能晚于 until (%s)" % (since_d, until_d))
+    source_q = (source or "").strip().lower()
+    today = _today()
     ns = notes(store)
     words, q_cjk, tri = tokenize(query or "")
+    filters = {}
+    if wanted_tags:
+        filters["tag"] = sorted(wanted_tags)
+    if since_d:
+        filters["since"] = since_d
+    if until_d:
+        filters["until"] = until_d
+    if source_q:
+        filters["source"] = source_q
+    if include_expired:
+        filters["include_expired"] = True
     trace = {
         "scanned": len(ns),
         "scope": sorted(allowed_folders) if allowed_folders else [],
+        "filters": filters,
         "tokens": {"words": words, "cjk": q_cjk, "tri_count": len(tri)},
         "lexical_candidates": 0,
+        "expired_hidden": 0,
         "seeds": 0,
         "folders": [],
         "hops": [],
@@ -497,9 +558,34 @@ def recall(query, store="all", limit=6, min_score=3.5, hops=2, decay=0.6, expand
     if not ns or not (query or "").strip():
         return empty
     by_key = {n.key: n for n in ns}
-    lex = _lexical(ns, (words, q_cjk, tri))
-    if allowed_folders:
-        lex = {k: v for k, v in lex.items() if by_key[k].store == "vault" and by_key[k].folder in allowed_folders}
+
+    def matches_meta(n):
+        if allowed_folders and not (n.store == "vault" and n.folder in allowed_folders):
+            return False
+        if wanted_tags and not ({t.lower() for t in n.tags()} & wanted_tags):
+            return False
+        if since_d or until_d:
+            d = n.date()
+            if not d:
+                return False
+            if since_d and d < since_d:
+                return False
+            if until_d and d > until_d:
+                return False
+        if source_q and source_q not in n.source().lower():
+            return False
+        return True
+
+    lex_raw = _lexical(ns, (words, q_cjk, tri))
+    lex = {}
+    for k, v in lex_raw.items():
+        n = by_key[k]
+        if not matches_meta(n):
+            continue
+        if not include_expired and n.expired(today):
+            trace["expired_hidden"] += 1
+            continue
+        lex[k] = v
     trace["lexical_candidates"] = len(lex)
 
     def passes(score, ev, terms):
@@ -567,15 +653,19 @@ def recall(query, store="all", limit=6, min_score=3.5, hops=2, decay=0.6, expand
         return text
 
     by_lex = sorted(seeds, key=lambda k: (-seeds[k][0], k))
-    by_graph = sorted(score, key=lambda k: -score[k])
-    if allowed_folders:
-        by_graph = [k for k in by_graph if nodes[k].store == "vault" and nodes[k].folder in allowed_folders]
+    by_graph = [
+        k for k in sorted(score, key=lambda k: -score[k])
+        if matches_meta(nodes[k]) and (include_expired or not nodes[k].expired(today))
+    ]
     fused = {}
     for ranking, weight in ((by_lex, 0.6), (by_graph, 0.4)):
         for rank, k in enumerate(ranking, 1):
             fused[k] = fused.get(k, 0.0) + weight / (60 + rank)
     trace["superseded_demoted"] = sum(1 for k in fused if nodes[k].superseded())
-    fused = {k: (v * 0.35 if nodes[k].superseded() else v) for k, v in fused.items()}  # 失效旧结论降权到替代者之后
+    fused = {
+        k: (v * 0.35 if (nodes[k].superseded() or nodes[k].expired(today)) else v)
+        for k, v in fused.items()
+    }  # 失效/过期旧结论降权到有效笔记之后
     items = []
     for k in sorted(fused, key=lambda k: -fused[k])[:limit]:
         n = nodes[k]
@@ -592,6 +682,7 @@ def recall(query, store="all", limit=6, min_score=3.5, hops=2, decay=0.6, expand
             "why": [e[1] for e in seeds[k][1]][:3] if k in seeds else [],
             "terms": seeds[k][2] if k in seeds else [],
             "superseded": [nodes[x].slug for x in superseded_by.get(k, [])],
+            "expired": n.expires() if n.expired(today) else "",
             "description": re.sub(r"\s+", " ", n.description)[:110],
         })
     out.update(items=items, seeds=len(seeds))
@@ -611,6 +702,9 @@ def _format_trace(tr):
         "  范围: %s | 扫描 %d 篇 → 词面候选 %d → 过阈值种子 %d" % (
             scope, tr.get("scanned", 0), tr.get("lexical_candidates", 0), tr.get("seeds", 0)),
     ]
+    if tr.get("filters"):
+        flt = ", ".join("%s=%s" % (k, ",".join(v) if isinstance(v, list) else v) for k, v in tr["filters"].items())
+        lines.append("  过滤: " + flt)
     if parts:
         lines.append("  分词: " + " ; ".join(parts))
     if tr.get("folders"):
@@ -619,6 +713,8 @@ def _format_trace(tr):
     if tr.get("hops"):
         hops_s = " → ".join("第%d跳(前沿%d/扩出%d)" % (h["depth"], h["frontier"], h["expanded"]) for h in tr["hops"])
         lines.append("  图扩展: %s (收敛于第%d跳)" % (hops_s, tr.get("converged_at", 0)))
+    if tr.get("expired_hidden"):
+        lines.append("  过期隐藏: %d 篇 (用 --include-expired 可查看)" % tr["expired_hidden"])
     if tr.get("superseded_demoted"):
         lines.append("  失效降权: %d 篇" % tr["superseded_demoted"])
     return "\n".join(lines)
@@ -651,6 +747,8 @@ def format_recall(r, brief=False, show_trace=False):
             lines.append("   摘要: %s" % it["description"])
         if it.get("superseded"):
             lines.append("   ⚠ 已被 %s 替代(status: superseded,仅作历史参考)" % ", ".join("[[%s]]" % s for s in it["superseded"]))
+        if it.get("expired"):
+            lines.append("   ⚠ 已于 %s 过期(expires,仅作历史参考)" % it["expired"])
     if show_trace and r.get("trace"):
         lines.append("")
         lines.append(_format_trace(r["trace"]))
@@ -691,7 +789,7 @@ def _cached_dedupe_index(ns):
             if len(p) < 12:
                 continue
             idx = len(owners)
-            owners.append(n)
+            owners.append((n, para.strip().lstrip("-*•· ").strip()[:100]))
             for g in _grams(p):
                 s = inv.get(g)
                 if s is None:
@@ -707,7 +805,7 @@ def _cached_dedupe_index(ns):
 
 def dedupe(facts, ns):
     """逐句判断已知/新。字面级的重复检测:一句事实的 4-gram 有 85% 以上出现在
-    某段已有文字里,就算已知并记下出处。换了个说法的同一件事检不出来,那要靠语义向量。"""
+    某段已有文字里,就算已知并记下出处;30%~84% 重合另作疑似口径冲突/更新候选。"""
     inv, owners = _cached_dedupe_index(ns)
     judged = []
     for f in facts:
@@ -723,7 +821,10 @@ def dedupe(facts, ns):
                     best, hit = c / len(gs), idx
         item = {"fact": f, "state": "known" if best >= 0.85 else "new", "overlap": round(best, 2)}
         if hit is not None:
-            item["in"] = owners[hit].slug
+            owner_note, excerpt = owners[hit]
+            item["in"] = owner_note.slug
+            if best >= 0.30:
+                item["excerpt"] = excerpt
         judged.append(item)
     return judged
 
@@ -838,13 +939,31 @@ def _write(path, text):
     _DEDUPE_CACHE.clear()
 
 
+def _set_fm_scalar(text, key, value):
+    """设置或更新 frontmatter 里的单个标量字段(如 expires)。"""
+    lines = text.split("\n")
+    if not lines or lines[0].strip() != "---":
+        return text
+    end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
+    if end is None:
+        return text
+    at = next((i for i in range(1, end) if re.match(r"^%s:\s*" % re.escape(key), lines[i])), None)
+    line = "%s: %s" % (key, value)
+    if at is None:
+        lines[end:end] = [line]
+    else:
+        lines[at] = line
+    return "\n".join(lines)
+
+
 def remember(text, title, description, folder, source="memory-engine", heading=None,
-             append_to=None, links=None, dry_run=False):
+             append_to=None, links=None, expires=None, dry_run=False):
     """写一条记忆。已知的事实跳过;新事实追加到它们所属的笔记,没有归属就新建。
-    返回回执:写到了哪、哪些被跳过及出处。dry_run=True 只给方案不落盘。"""
+    返回回执:写到了哪、哪些被跳过及出处、疑似口径冲突候选(30%~84% 重合)。dry_run=True 只给方案不落盘。"""
     if folder not in FOLDERS:
         raise ValueError("folder 需为以下之一: %s" % ", ".join(FOLDERS))
     slug = _slugify(title)
+    expires_d = _parse_iso_date(expires, "expires")
     description = re.sub(r"\s+", " ", description or "").strip()
     if not description:
         raise ValueError("desc 必填:一句话说明这条记忆是什么")
@@ -855,9 +974,17 @@ def remember(text, title, description, folder, source="memory-engine", heading=N
     judged = dedupe(facts, ns)
     new = [j["fact"] for j in judged if j["state"] == "new"]
     known = [{"fact": j["fact"], "in": j.get("in"), "overlap": j["overlap"]} for j in judged if j["state"] == "known"]
+    conflicts = [
+        {"fact": j["fact"], "with": j["in"], "overlap": j["overlap"], "excerpt": j.get("excerpt", "")}
+        for j in judged
+        if j["state"] == "new" and j.get("in") and 0.30 <= j["overlap"] < 0.85
+    ][:5]
     by_slug = {n.slug: n for n in ns if n.folder in FOLDERS}
     receipt = {"action": None, "dry_run": bool(dry_run), "folder": folder, "slug": slug, "path": None,
-               "written": [], "already_known": known, "links_added": 0, "index_rebuilt": False}
+               "written": [], "already_known": known, "possible_conflicts": conflicts,
+               "links_added": 0, "index_rebuilt": False}
+    if expires_d:
+        receipt["expires"] = expires_d
     if not new:
         where = sorted({k["in"] for k in known if k["in"]})
         receipt["action"] = "skipped"
@@ -878,10 +1005,14 @@ def remember(text, title, description, folder, source="memory-engine", heading=N
         added = 0
         if links:
             content, added = _add_relations(content, links, date)
+        if expires_d:
+            content = _set_fm_scalar(content, "expires", expires_d)
     else:
         head = ["---", "title: %s" % slug, "description: %s" % _yaml_str(description),
                 "tags:", "  - 记忆引擎", "  - %s" % FOLDERS[folder], "folder: %s" % folder,
                 "source: %s" % _yaml_str(source), "created: %s" % date]
+        if expires_d:
+            head.append("expires: %s" % expires_d)
         content = "\n".join(head + ["---", "", "# %s" % (heading or slug), "", block, ""])
         added = 0
         if links:
@@ -1064,6 +1195,8 @@ def _format_note_l0_l1(rp, text, store_name, level, ns=None, note=None):
     if note.superseded():
         by = ", ".join("[[%s]]" % s for s in superseded_by) if superseded_by else "新笔记"
         out.append("状态: ⚠ superseded (已被 %s 替代)" % by)
+    if note.expires():
+        out.append("有效期: %s%s" % (note.expires(), " (⚠ 已过期)" if note.expired() else ""))
     out.append("摘要: %s" % desc)
     out.append("规模: %d 行" % len(lines))
     if level == "L0":
@@ -1137,7 +1270,9 @@ def read(path, start_line=1, end_line=200, store="vault", level="L2"):
 
 
 def _folder_summary(folder, folder_notes, und):
+    today = _today()
     superseded = sum(1 for n in folder_notes if n.superseded())
+    expired = sum(1 for n in folder_notes if not n.superseded() and n.expired(today))
     tag_counts = Counter(t for n in folder_notes for t in n.tags() if t not in _GENERIC_TAGS)
     by_deg = sorted(folder_notes, key=lambda n: (-len(und.get(n.key, {})), n.slug))
     hubs = [
@@ -1153,8 +1288,9 @@ def _folder_summary(folder, folder_notes, und):
         "folder": folder,
         "label": FOLDERS.get(folder, folder),
         "total": len(folder_notes),
-        "active": len(folder_notes) - superseded,
+        "active": len(folder_notes) - superseded - expired,
         "superseded": superseded,
+        "expired": expired,
         "top_tags": [t for t, _ in tag_counts.most_common(5)],
         "hubs": hubs,
         "recent": recent,
@@ -1182,15 +1318,17 @@ def overview(target="", store="vault"):
             fnotes = [n for n in ns if n.folder == fname]
             summary = _folder_summary(fname, fnotes, und)
             summary["kind"] = "folder"
+            today = _today()
             summary["notes"] = [
                 {
                     "slug": n.slug,
                     "date": n.date(),
                     "superseded": n.superseded(),
+                    "expired": n.expired(today),
                     "degree": len(und.get(n.key, {})),
                     "description": re.sub(r"\s+", " ", n.description)[:100],
                 }
-                for n in sorted(fnotes, key=lambda x: (x.superseded(), -len(und.get(x.key, {})), x.slug))
+                for n in sorted(fnotes, key=lambda x: (x.superseded() or x.expired(today), -len(und.get(x.key, {})), x.slug))
             ]
             return summary
         return {"kind": "note", "target": t, "store": store, "text": read(t, store=store, level="L1")}
@@ -1234,7 +1372,12 @@ def format_overview(r):
             lines.append("枢纽节点: " + " ; ".join("[[%s]](度%d)" % (h["slug"], h["degree"]) for h in r["hubs"]))
         lines.append("")
         for it in r["notes"]:
-            badge = " [superseded]" if it["superseded"] else ""
+            badges = []
+            if it["superseded"]:
+                badges.append("[superseded]")
+            if it.get("expired"):
+                badges.append("[expired]")
+            badge = (" " + " ".join(badges)) if badges else ""
             lines.append("- [[%s]]%s — %s" % (it["slug"], badge, it["description"] or "(无摘要)"))
         return "\n".join(lines)
     lines = ["# [L1] 记忆库目录概览 — 共 %d 篇" % r["total"], "路径: %s" % r["root"]]

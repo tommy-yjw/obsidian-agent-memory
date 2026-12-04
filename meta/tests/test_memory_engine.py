@@ -690,5 +690,99 @@ class CacheTests(_FixtureMixin, unittest.TestCase):
         self.assertEqual(wrapped.call_count, 1, "read(L1) 不应重复扫描 notes()")
 
 
+class ExpirationTests(_FixtureMixin, unittest.TestCase):
+    """Mem0 expiration_date 启发的软过期:到期默认在 recall 隐藏,read 原文仍可读,加 --include-expired 可查。"""
+
+    def setUp(self):
+        super().setUp()
+        e.root("vault").mkdir(parents=True, exist_ok=True)
+        (e.root("vault") / "Index.md").write_text("---\ntitle: Index\nupdated: 2026-12-04\n---\n\n## Entities\n", encoding="utf-8")
+
+    def test_expired_note_is_hidden_by_default_and_shown_with_flag(self):
+        e.remember("Zephyrkit 临时联调环境密码本周有效。", "zephyr-temp", "Zephyrkit 临时环境", "Sessions", expires="2020-01-01")
+        e.remember("Zephyrkit 长期架构说明持续有效。", "zephyr-arch", "Zephyrkit 长期架构", "Entities", expires="2099-12-31")
+        r_default = e.recall("Zephyrkit", store="vault", limit=5)
+        self.assertEqual(slugs(r_default), ["zephyr-arch"])
+        self.assertEqual(r_default["trace"]["expired_hidden"], 1)
+        r_all = e.recall("Zephyrkit", store="vault", limit=5, include_expired=True)
+        self.assertEqual(slugs(r_all), ["zephyr-arch", "zephyr-temp"])
+        self.assertEqual(r_all["items"][1]["expired"], "2020-01-01")
+        self.assertIn("已于 2020-01-01 过期", e.format_recall(r_all, show_trace=True))
+        # read 原文与 L0 仍可直接访问
+        l0 = e.read("zephyr-temp", store="vault", level="L0")
+        self.assertIn("有效期: 2020-01-01 (⚠ 已过期)", l0)
+        # overview 统计已过期数
+        ov = e.overview("Sessions")
+        self.assertEqual(ov["expired"], 1)
+        self.assertIn("[expired]", e.format_overview(ov))
+
+    def test_invalid_expires_date_is_rejected(self):
+        with self.assertRaises(ValueError):
+            e.remember("测试非法过期日期的校验行为。", "bad-exp", "非法日期", "Sessions", expires="2026-02-30")
+
+
+class ConflictHintTests(_FixtureMixin, unittest.TestCase):
+    """Mem0 ADD/UPDATE/NOOP 裁决的零 LLM 版:中度重合(30%~84%)在 remember 回执提示疑似口径冲突。"""
+
+    def setUp(self):
+        super().setUp()
+        e.root("vault").mkdir(parents=True, exist_ok=True)
+        (e.root("vault") / "Index.md").write_text("---\ntitle: Index\nupdated: 2026-12-04\n---\n\n## Patterns\n", encoding="utf-8")
+
+    def test_moderate_overlap_surfaces_possible_conflicts(self):
+        e.remember("智能体评测平台默认使用 Python3 进行本地脚本构建与验证。", "eval-build-old", "旧构建约定", "Patterns")
+        r = e.remember("智能体评测平台默认使用 Rust 二进制进行本地构建与验证。", "eval-build-new", "新构建约定", "Patterns")
+        self.assertEqual(r["action"], "created")
+        self.assertTrue(r["possible_conflicts"], "中度重合应给出疑似冲突提示")
+        self.assertEqual(r["possible_conflicts"][0]["with"], "eval-build-old")
+        self.assertIn("Python3", r["possible_conflicts"][0]["excerpt"])
+
+    def test_cli_remember_renders_conflict_and_expires(self):
+        e.remember("个人项目发版流程默认手工打包并上传归档文件。", "release-old", "旧发版流程", "Patterns")
+        code, out = run_cli([
+            "remember", "--title", "release-new", "--folder", "Patterns",
+            "--desc", "新发版流程", "--expires", "2099-01-01",
+            "--text", "个人项目发版流程默认改为自动流水线打包并上传归档文件。",
+        ])
+        self.assertEqual(code, 0, out)
+        self.assertIn("疑似口径冲突/更新", out)
+        self.assertIn("有效期至:2099-01-01", out)
+
+
+class MetadataFilterTests(_FixtureMixin, unittest.TestCase):
+    """Mem0 元数据过滤的零依赖版:recall 支持 --tag / --since / --until / --source 组合过滤。"""
+
+    def _add_rich_note(self, slug, desc, body, tags, created, source, folder="Entities"):
+        path = e.root("vault") / folder / (slug + ".md")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tag_lines = "\n".join("  - %s" % t for t in tags)
+        path.write_text(
+            "---\ntitle: %s\ndescription: %s\ntags:\n%s\nfolder: %s\nsource: %s\ncreated: %s\n---\n\n%s\n" % (
+                slug, json.dumps(desc, ensure_ascii=False), tag_lines, folder,
+                json.dumps(source, ensure_ascii=False), created, body),
+            encoding="utf-8",
+        )
+
+    def setUp(self):
+        super().setUp()
+        self._add_rich_note("kestrel-a", "Kestrel 调度设计", "Kestrel 调度设计详情，见 [[kestrel-b]]。", ["架构", "后端"], "2026-10-01", "Codex 会话（2026-10-01）")
+        self._add_rich_note("kestrel-b", "Kestrel 压测记录", "Kestrel 压测结果记录。", ["压测"], "2026-12-01", "Antigravity 会话（2026-12-01）")
+
+    def test_recall_filters_by_tag_date_and_source(self):
+        self.assertEqual(slugs(e.recall("Kestrel", store="vault", tag="压测")), ["kestrel-b"])
+        self.assertEqual(slugs(e.recall("Kestrel", store="vault", since="2026-11-01")), ["kestrel-b"])
+        self.assertEqual(slugs(e.recall("Kestrel", store="vault", until="2026-11-01")), ["kestrel-a"])
+        self.assertEqual(slugs(e.recall("Kestrel", store="vault", source="codex")), ["kestrel-a"])
+        with self.assertRaises(ValueError):
+            e.recall("Kestrel", store="vault", since="2026-12-10", until="2026-12-01")
+
+    def test_cli_recall_metadata_filters_and_trace(self):
+        code, out = run_cli(["recall", "Kestrel", "--store", "vault", "--source", "Antigravity", "--since", "2026-11-15", "--trace"])
+        self.assertEqual(code, 0, out)
+        self.assertIn("[[kestrel-b]]", out)
+        self.assertNotIn("[[kestrel-a]]", out)
+        self.assertIn("过滤:", out)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
