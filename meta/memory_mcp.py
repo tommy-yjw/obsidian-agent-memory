@@ -63,24 +63,32 @@ def memory_overview(target: str = "", store: str = "vault") -> str:
 
 
 @mcp.tool()
-def memory_recall(query: str, store: str = "all", limit: int = 6, folder: str = "", trace: bool = False) -> str:
-    """按问题召回相关记忆:词面匹配打分,再沿笔记间的链接扩散;支持 folder 限定目录(如 Mistakes 或 Patterns,Mistakes),trace=True 输出白盒检索轨迹。回答涉及用户偏好、项目事实、过往决定、踩坑经验之前先调用。"""
+def memory_recall(query: str, store: str = "all", limit: int = 6, folder: str = "",
+                  tag: str = "", since: str = "", until: str = "", source: str = "",
+                  include_expired: bool = False, trace: bool = False) -> str:
+    """按问题召回相关记忆:词面匹配打分,再沿笔记间的链接扩散;支持 folder/tag/since/until/source 元数据过滤与软过期隐藏,trace=True 输出白盒检索轨迹。回答涉及用户偏好、项目事实、过往决定、踩坑经验之前先调用。"""
     try:
-        return e.format_recall(e.recall(query, store, limit, folder=folder or None), show_trace=trace)
+        return e.format_recall(
+            e.recall(query, store, limit, folder=folder or None, tag=tag or None,
+                     since=since or None, until=until or None, source=source or None,
+                     include_expired=include_expired),
+            show_trace=trace,
+        )
     except ValueError as ex:
         return "error: %s" % ex
 
 
 @mcp.tool()
 def memory_remember(title: str, folder: str, description: str, text: str, source: str = "mcp",
-                    append_to: str = "", links: Optional[List[str]] = None, dry_run: bool = False) -> str:
-    """写一条记忆。自动去重:库里已有的事实跳过并报告出处,只有新事实落盘(追加到所属笔记,或新建),写完重建索引。
+                    append_to: str = "", links: Optional[List[str]] = None,
+                    expires: str = "", dry_run: bool = False) -> str:
+    """写一条记忆。自动去重并提示疑似口径冲突(30%~84%重合);支持 expires=YYYY-MM-DD 软过期;写完重建索引。
     title=英文短横线 slug;folder=Entities/Patterns/Mistakes/Decisions/Sessions 之一;description=一句话说明;
     text=记忆内容,一句一条;append_to=指定追加到哪篇笔记;links=带类型的边,写法 "目标slug:类型:说明";
-    dry_run=True 只给方案不落盘。返回回执。"""
+    expires=可选有效期 YYYY-MM-DD;dry_run=True 只给方案不落盘。返回回执。"""
     try:
         r = e.remember(text, title=title, description=description, folder=folder, source=source,
-                       append_to=append_to or None, links=links, dry_run=dry_run)
+                       append_to=append_to or None, links=links, expires=expires or None, dry_run=dry_run)
     except ValueError as ex:
         return "error: %s" % ex
     return _json(r)

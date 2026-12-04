@@ -14,7 +14,7 @@ Markdown files are the single source of truth. A dependency-free Python engine e
 
 **No daemon, no API key, no third-party dependencies** — your memory stays a plain note you can read, edit, back up and migrate.
 
-Every trade-off is recorded in [DESIGN.md](DESIGN.md). The methodology draws on seven projects — ReMe, TencentDB Agent Memory, mnemon, Graphiti, Letta, A-MEM and OpenViking (see [Standing on the shoulders of giants](#standing-on-the-shoulders-of-giants)) — but the implementation is independent: roughly 1,800 lines of Python.
+Every trade-off is recorded in [DESIGN.md](DESIGN.md). The methodology draws on eight projects — ReMe, TencentDB Agent Memory, mnemon, Graphiti, Letta, A-MEM, OpenViking and Mem0 (see [Standing on the shoulders of giants](#standing-on-the-shoulders-of-giants)) — but the implementation is independent: roughly 1,900 lines of Python.
 
 ## Why
 
@@ -63,9 +63,9 @@ This project takes a different position:
 
 | Primitive | What it does | Who decides |
 |---|---|---|
-| `recall "question"` | Scores by lexical match (rarity-weighted), expands two hops along typed edges, then fuses the results with RRF. Every hit carries its evidence, matched terms and arrival path; supports `--folder` directory scoping and `--trace` white-box retrieval trajectory; invalidated notes are downweighted and labelled with their replacement. | Code scores, the agent decides what to use |
+| `recall "question"` | Scores by lexical match (rarity-weighted), expands two hops along typed edges, then fuses the results with RRF. Every hit carries its evidence, matched terms and arrival path; supports `--folder / --tag / --since / --until / --source` filters, `--include-expired`, and `--trace` white-box retrieval trajectory; invalidated/expired notes are downweighted or hidden by default. | Code scores, the agent decides what to use |
 | `overview [folder\|slug]` | Deterministically builds an L1 directory semantic-container overview (counts, invalidated count, top tags, hub nodes, recent notes) or a single-note L1 structural outline; paired with `read --level L0\|L1\|L2` for progressive loading with zero LLM cost and zero sidecar drift. | Code summarizes structure, agent drills into L2 on demand |
-| `remember --title --folder --desc --text` | Sentence-level 4-gram dedup — known facts are skipped and their source reported. New facts are appended to the owning note or a new note is created; frontmatter is backfilled and the index rebuilt. The receipt includes "neighbour hints": existing notes that may deserve an edge. | The LLM writes the content, code dedups and persists it |
+| `remember --title --folder --desc --text` | Sentence-level 4-gram dedup (≥85% skipped as known, 30%–84% surfaced as `possible_conflicts`); supports `--expires YYYY-MM-DD` soft expiration; appends or creates notes, backfills frontmatter, rebuilds index and returns neighbour hints. | The LLM writes the content, code dedups and persists it |
 | `link A B <type> "why"` | Records a typed edge (entity / causal / temporal / semantic / supersedes); `supersedes` propagates an invalidation marker onto the older note. | The LLM judges the relation, code writes it |
 | `distill` | Lists the Sessions that are still raw evidence awaiting distillation. | Code detects, the LLM or a human distils |
 
@@ -101,6 +101,7 @@ Any exception is silently swallowed. Every injection appends one line to `~/.cac
 | [Letta](https://github.com/letta-ai/letta) | Core memory blocks (a data-driven resident set), background curation | The resident list is one Markdown file; background curation becomes a scheduled review task |
 | [A-MEM](https://arxiv.org/abs/2502.12102) | New memories trigger neighbourhood reorganization | `remember` receipts carry neighbour hints; whether to actually create an edge is still up to the LLM or you |
 | [OpenViking](https://github.com/volcengine/OpenViking) | L0/L1/L2 progressive context loading, directory semantic containers, path-scoped retrieval and observable retrieval trajectories | Dropped the daemon server and async LLM sidecar queue (avoiding dedup fragmentation and lag); implemented deterministic on-demand `read --level L0\|L1\|L2`, `overview`, and `recall --folder/--trace` with zero drift |
+| [Mem0](https://github.com/mem0ai/mem0) | `expiration_date` soft expiration, write-time conflict resolution (`ADD/UPDATE/NOOP`) and metadata/date-range filters | Dropped the vector/graph DBs and background LLM auto-extraction (avoiding junk facts); implemented `expires` frontmatter soft-hiding, 30%–84% `possible_conflicts` hints in `remember`, and `recall --tag/--since/--until/--source` |
 
 ## Quick start
 
@@ -151,7 +152,7 @@ export MEMORY_VAULT_ROOT=/path/to/your/vault
 ## Performance & tests
 
 - **Pure-Python performance** (zero third-party dependencies, no on-disk cache): the engine maintains an in-memory cache validated by `(mtime_ns, ctime_ns, size, ino)` for `Note` objects, the link graph and the 4-gram dedup inverted index, plus substring prefiltering in `_lexical`. On a real ~150-note / 1 MB vault, warm MCP calls take roughly **3–6 ms** for `recall`, **1.4 ms** for `overview`, **0.9 ms** for `read --level L1` and **0.7 ms** for `dedupe` (short-lived CLI runs ~40–70 ms end-to-end).
-- **53 regression checks**: fixed fixtures cover multi-term recall, English singular/plural matching, five relation types, the Codex hook protocol, L0/L1/L2 progressive reading, directory overviews, folder-scoped recall, white-box retrieval traces and in-memory stat-cache invalidation. Writes run against temporary fixtures or copies. Real-corpus calibration checks are **skipped automatically** in a sample-only checkout (30 pass, 23 skip).
+- **59 regression checks**: fixed fixtures cover multi-term recall, English singular/plural matching, five relation types, the Codex hook protocol, L0/L1/L2 progressive reading, directory overviews, folder/metadata filters, white-box retrieval traces, soft expiration, conflict candidate hints and in-memory stat-cache invalidation. Writes run against temporary fixtures or copies. Real-corpus calibration checks are **skipped automatically** in a sample-only checkout (36 pass, 23 skip).
 
 ## Known limits (when to move to something stronger)
 

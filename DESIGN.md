@@ -22,8 +22,8 @@ TAM 用异步 LLM 管线逐会话做 L0→L3 蒸馏,效果最好,但每轮烧 to
 
 - **待提炼检测**(`distill`):纯图计算——Sessions 笔记无上层入边 = 未提炼。LLM 判断留给定时回顾任务(批次摊薄成本)
 - **提炼完成标记**:溯源边(`Entities → Sessions`,note="提炼自该记录")建立即自动移出清单——溯源与状态是同一件事,不做旁路日志
-- **失效检测**(`superseded()`):读 frontmatter 一个字段,零成本
-- **近邻发现**(remember 回执):复用 recall 的词面+图融合,零额外基建
+- **失效检测**(`superseded()` / `expired()`):读 frontmatter `status` 与 `expires` 两个字段,零成本;过期笔记在 `recall` 默认隐藏、`read` 原文仍可读(借鉴 Mem0 `expiration_date`)
+- **冲突与近邻发现**(remember 回执):4-gram 重合 30%~84% 标为 `possible_conflicts`(Mem0 `ADD/UPDATE/NOOP` 裁决的零 LLM 版),近邻复用 recall 融合,代码找候选、LLM 决定怎么处理
 - **L0/L1 渐进概览**(`read --level L0|L1` 与 `overview`):借鉴 OpenViking 的 `.abstract.md` / `.overview.md` 三层加载,但不养异步 LLM 边车队列(省 token 且永不与正文漂移),按需直接从 frontmatter、带行号标题目录和图度数确定性算出
 
 共同模式:**代码负责"找出候选",LLM 只负责"判断内容"**——这是 mnemon"LLM-supervised"立场在新处的应用。
@@ -68,15 +68,16 @@ TAM 用异步 LLM 管线逐会话做 L0→L3 蒸馏,效果最好,但每轮烧 to
 
 | 维度 | Mem0 | Letta | mnemon | ReMe | TAM | OpenViking | **本项目** |
 |---|---|---|---|---|---|---|---|
-| 存储 | 数据库 | 数据库 | SQLite | Markdown+服务 | SQLite+服务 | 虚拟文件系统(AGFS) | **纯 Markdown(Obsidian)** |
-| 模式 | LLM 内嵌 | LLM 内嵌 | LLM 监督引擎 | 文件原生+服务 | LLM 内嵌+服务 | 上下文库+异步提取 | **文件注入+引擎自动化** |
+| 存储 | 向量+图库(Neo4j) | 数据库 | SQLite | Markdown+服务 | SQLite+服务 | 虚拟文件系统(AGFS) | **纯 Markdown(Obsidian)** |
+| 模式 | LLM 抽取+冲突更新 | LLM 内嵌 | LLM 监督引擎 | 文件原生+服务 | LLM 内嵌+服务 | 上下文库+异步提取 | **文件注入+引擎自动化** |
 | 常驻服务 | 需要 | 需要 | 单二进制 | 需要 | 四服务 | 需要 | **零** |
-| 人可直接读改 | ✗ | ✗ | ✗ | ✓ | 面板 | 需经服务端 | **✓(Obsidian)** |
+| 人可直接读改 | ✗(需面板/SDK) | ✗ | ✗ | ✓ | 面板 | 需经服务端 | **✓(Obsidian)** |
 | 渐进加载(L0/L1/L2) | — | — | — | — | — | 异步 LLM 边车 | **确定性按需 overview + read --level** |
 | 检索可观测性 | ✗ | ✗ | 路径 | ✗ | 溯源日志 | 目录递归轨迹 | **依据+到达路径+白盒 trace** |
-| 写入去重 | 单遍 ADD | — | ✓ | — | ✓ | 弱(易攒碎片) | ✓(4-gram 字面级) |
+| 元数据/时间过滤 | ✓(user/agent/日期) | 部分 | 部分 | 部分 | ✓ | 路径限定 | **✓(folder/tag/since/until/source)** |
+| 写入去重与冲突 | LLM 判 ADD/UPDATE/DELETE/NOOP | — | ✓ | — | ✓ | 弱(易攒碎片) | **4-gram 去重 + 中度重合冲突候选提示** |
 | 分层提炼 | — | sleep-time | — | daily→digest | L0→L3 | 异步 commit | **distill 检测+回顾批次** |
-| 失效语义 | ADD-only 积累 | — | 衰减/回收 | — | — | 覆盖/演进 | **supersedes 联动+召回降权** |
+| 失效与过期语义 | `expiration_date` 软隐藏 + UPDATE/DELETE | — | 衰减/回收 | — | — | 覆盖/演进 | **`supersedes` 联动 + `expires` 软过期** |
 | 主动性提醒 | — | — | Stop 时 | proactive_read | — | — | **提问时(省一轮)** |
 
 ## 10. 诚实的失败清单(防未来重蹈)
