@@ -52,6 +52,73 @@ EXCLUDES = ["!.obsidian", "!.git", "!.trash", "!**/.workbuddy/**"]
 WIKILINK = re.compile(r"\[\[([^\]\n]+?)\]\]")
 MDLINK = re.compile(r"\[[^\]\n]+\]\(([^)\s]+?\.md)(?:#[^)]*)?\)")
 _DATE = re.compile(r"(\d{4}-\d{2}-\d{2})")
+_ABS_DATE = re.compile(r"\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?")
+_REL_TIME_DAY_OFFSET = {
+    "前天": -2,
+    "昨天": -1, "昨日": -1, "yesterday": -1,
+    "今天": 0, "今日": 0, "today": 0,
+    "明天": 1, "明日": 1, "tomorrow": 1,
+    "后天": 2,
+}
+_REL_TIME_CJK = re.compile(r"(今天|今日|昨天|昨日|前天|明天|明日|后天|本周|这周|上周|下周|本月|上个月|下个月|今年|去年|明年|刚才|刚刚|前几天|最近几天)")
+_REL_TIME_EN = re.compile(r"(?<![a-z0-9])(today|yesterday|tomorrow|this week|last week|next week|this month|last month|next month|just now)(?![a-z0-9])", re.I)
+
+
+def truncate_output(text, max_chars=0):
+    """统一输出字符预算护栏(借鉴 Scroll / Context Folding):避免单次工具返回灌爆上下文。
+    max_chars <= 0 表示不截断;超限时按行边界截断并附截断提示。"""
+    limit = int(max_chars or 0)
+    if limit <= 0 or not isinstance(text, str) or len(text) <= limit:
+        return text
+    if limit < 80:
+        return text[:limit]
+    footer_tpl = "\n…（已按 max_chars=%d 预算截断，省略约 %d 字符；可调大 max_chars 或按行 read --level L2 查看）"
+    reserve = len(footer_tpl % (limit, len(text))) + 8
+    body_budget = max(20, limit - reserve)
+    cut = text[:body_budget]
+    nl = cut.rfind("\n")
+    if nl >= body_budget // 2:
+        cut = cut[:nl]
+    omitted = max(1, len(text) - len(cut))
+    footer = footer_tpl % (limit, omitted)
+    out = cut + footer
+    return out if len(out) <= limit else text[:limit]
+
+
+def detect_relative_time(fact):
+    """检测句子中未锚定绝对日期的相对时间词(借鉴 SimpleMem 时间绝对化)。"""
+    if _ABS_DATE.search(fact or ""):
+        return []
+    hits = []
+    for m in _REL_TIME_CJK.finditer(fact or ""):
+        if m.group(1) not in hits:
+            hits.append(m.group(1))
+    for m in _REL_TIME_EN.finditer(fact or ""):
+        term = m.group(1)
+        if term.lower() not in [h.lower() for h in hits]:
+            hits.append(term)
+    return hits
+
+
+def anchor_relative_time(fact, base_date=None):
+    """把句子中未锚定日期的相对时间词补上绝对日期锚点。返回 (改写后的句子, 是否有改写)。"""
+    terms = detect_relative_time(fact)
+    if not terms:
+        return fact, False
+    ref = datetime.date.fromisoformat(base_date or _today())
+    updated = fact
+    anchored = False
+    for term in terms:
+        offset = _REL_TIME_DAY_OFFSET.get(term.lower())
+        if offset is not None:
+            resolved = (ref + datetime.timedelta(days=offset)).isoformat()
+            pat = re.compile(re.escape(term), re.I if term.isascii() else 0)
+            updated, n = pat.subn("%s（%s）" % (term, resolved), updated, count=1)
+            if n:
+                anchored = True
+    if not anchored:
+        updated = updated.rstrip() + "（记录于 %s）" % ref.isoformat()
+    return updated, True
 
 # 进程内纯内存缓存(不落盘,按文件 stat 指纹自动失效;常驻 MCP 会话收益显著)
 _NOTE_CACHE = {}    # (store, path_str) -> (sig, Note)
@@ -721,7 +788,7 @@ def _format_trace(tr):
     return "\n".join(lines)
 
 
-def format_recall(r, brief=False, show_trace=False):
+def format_recall(r, brief=False, show_trace=False, max_chars=0):
     if not r["items"]:
         if r["weak"]:
             text = "没有足够强的命中。较弱的候选(供参考):\n" + "\n".join(
@@ -730,7 +797,7 @@ def format_recall(r, brief=False, show_trace=False):
             text = "no_results"
         if show_trace and r.get("trace"):
             text += "\n\n" + _format_trace(r["trace"])
-        return text
+        return truncate_output(text, max_chars)
     lines = ["记忆召回:「%s」(直接命中 %d 篇)" % (r["query"], r["seeds"])]
     for i, it in enumerate(r["items"], 1):
         if brief:
@@ -753,7 +820,7 @@ def format_recall(r, brief=False, show_trace=False):
     if show_trace and r.get("trace"):
         lines.append("")
         lines.append(_format_trace(r["trace"]))
-    return "\n".join(lines)
+    return truncate_output("\n".join(lines), max_chars)
 
 
 # ---------- 写入前去重 ----------
@@ -975,9 +1042,10 @@ def _set_fm_scalar(text, key, value):
 
 
 def remember(text, title, description, folder, source="memory-engine", heading=None,
-             append_to=None, links=None, expires=None, dry_run=False):
+             append_to=None, links=None, expires=None, anchor_time=False, dry_run=False):
     """写一条记忆。已知的事实跳过;新事实追加到它们所属的笔记,没有归属就新建。
-    返回回执:写到了哪、哪些被跳过及出处、疑似口径冲突候选(30%~84% 重合)。dry_run=True 只给方案不落盘。"""
+    返回回执:写到了哪、哪些被跳过及出处、疑似口径冲突候选(30%~84% 重合)与相对时间警告。
+    anchor_time=True 时自动为未锚定日期的相对时间词补上绝对日期。dry_run=True 只给方案不落盘。"""
     if folder not in FOLDERS:
         raise ValueError("folder 需为以下之一: %s" % ", ".join(FOLDERS))
     slug = _slugify(title)
@@ -997,9 +1065,32 @@ def remember(text, title, description, folder, source="memory-engine", heading=N
         for j in judged
         if j["state"] == "new" and j.get("in") and 0.30 <= j["overlap"] < 0.85
     ][:5]
+    date = _today()
+    warnings = []
+    time_anchored = 0
+    if new:
+        processed = []
+        for f in new:
+            rel_terms = detect_relative_time(f)
+            if rel_terms:
+                if anchor_time:
+                    f, changed = anchor_relative_time(f, base_date=date)
+                    if changed:
+                        time_anchored += 1
+                else:
+                    warnings.append({
+                        "type": "relative_time",
+                        "fact": f,
+                        "terms": rel_terms,
+                        "hint": "含未锚定日期的相对时间词(%s),建议写明绝对日期(如 %s)或传 --anchor-time 自动锚定" % (
+                            "/".join(rel_terms), date),
+                    })
+            processed.append(f)
+        new = processed
     by_slug = {n.slug: n for n in ns if n.folder in FOLDERS}
     receipt = {"action": None, "dry_run": bool(dry_run), "folder": folder, "slug": slug, "path": None,
                "written": [], "already_known": known, "possible_conflicts": conflicts,
+               "warnings": warnings, "time_anchored": time_anchored,
                "links_added": 0, "index_rebuilt": False}
     if expires_d:
         receipt["expires"] = expires_d
@@ -1018,7 +1109,6 @@ def remember(text, title, description, folder, source="memory-engine", heading=N
         cand = by_slug.get(Counter(k["in"] for k in known if k["in"]).most_common(1)[0][0])
         if cand is not None and cand.folder == folder:
             target = cand  # 仅在同目录时自动归并追加;跨目录新建不静默串台
-    date = _today()
     block = "\n".join("- " + f for f in new)
     if target is not None:
         content = target.text.rstrip("\n") + "\n\n**%s 追加**(来源:%s):\n%s\n" % (date, source, block)
@@ -1111,7 +1201,7 @@ def link(src, dst, etype, note="", store=None, dry_run=False):
 
 # ---------- 读:关键词检索 / 按行读 / 索引 ----------
 
-def search(query, store="all", limit=10):
+def search(query, store="all", limit=10, max_chars=0):
     cmd = ["rg", "-i", "-n", "--no-heading", "--glob", "*.md"]
     cmd += ["--glob=%s" % e for e in EXCLUDES]
     cmd += ["--", query] + [str(root(s)) for s in stores_of(store)]
@@ -1122,7 +1212,7 @@ def search(query, store="all", limit=10):
     lines = [l for l in proc.stdout.splitlines() if l.strip()]
     if not lines:
         return "no_results"
-    return "\n".join(lines[: max(1, limit) * 3])
+    return truncate_output("\n".join(lines[: max(1, limit) * 3]), max_chars)
 
 
 def resolve_read(path, store="vault"):
@@ -1258,7 +1348,7 @@ def _format_note_l0_l1(rp, text, store_name, level, ns=None, note=None):
     return "\n".join(out)
 
 
-def read(path, start_line=1, end_line=200, store="vault", level="L2"):
+def read(path, start_line=1, end_line=200, store="vault", level="L2", max_chars=0):
     """分层读取笔记(借鉴 OpenViking L0/L1/L2 渐进加载):
     L0 = 元数据 + 一句话摘要; L1 = L0 + 带行号标题目录 + 要点预览 + 图邻域; L2 = 正文按行读取。"""
     lvl = (level or "L2").strip().upper()
@@ -1282,11 +1372,14 @@ def read(path, start_line=1, end_line=200, store="vault", level="L2"):
     text = note.text if note is not None else rp.read_text(encoding="utf-8", errors="replace")
     if lvl in ("L0", "L1"):
         store_name = note.store if note is not None else _store_of_path(rp)
-        return _format_note_l0_l1(rp, text, store_name, lvl, ns=ns if (ns and store_name == store) else None, note=note)
+        return truncate_output(
+            _format_note_l0_l1(rp, text, store_name, lvl, ns=ns if (ns and store_name == store) else None, note=note),
+            max_chars,
+        )
     lines = text.split("\n")
     start = max(1, int(start_line))
     end = min(len(lines), max(int(end_line), start), start + 399)
-    return "# %s (lines %d-%d of %d)\n%s" % (rp, start, end, len(lines), "\n".join(lines[start - 1:end]))
+    return truncate_output("# %s (lines %d-%d of %d)\n%s" % (rp, start, end, len(lines), "\n".join(lines[start - 1:end])), max_chars)
 
 
 def _folder_summary(folder, folder_notes, und):
@@ -1373,14 +1466,14 @@ def overview(target="", store="vault"):
     return res
 
 
-def format_overview(r):
+def format_overview(r, max_chars=0):
     if r["kind"] == "note":
-        return r["text"]
+        return truncate_output(r["text"], max_chars)
     if r["kind"] == "study":
         lines = ["# [L1] study 学习库概览 (%d 篇)" % r["total"], "路径: %s" % r["root"], ""]
         for it in r["notes"]:
             lines.append("- [[%s]] (%d行) — %s" % (it["slug"], it["lines"], it["description"] or "(无摘要)"))
-        return "\n".join(lines)
+        return truncate_output("\n".join(lines), max_chars)
     if r["kind"] == "folder":
         lines = [
             "# [L1] %s（%s）概览 — 共 %d 篇（有效 %d，已失效 %d）" % (
@@ -1399,7 +1492,7 @@ def format_overview(r):
                 badges.append("[expired]")
             badge = (" " + " ".join(badges)) if badges else ""
             lines.append("- [[%s]]%s — %s" % (it["slug"], badge, it["description"] or "(无摘要)"))
-        return "\n".join(lines)
+        return truncate_output("\n".join(lines), max_chars)
     lines = ["# [L1] 记忆库目录概览 — 共 %d 篇" % r["total"], "路径: %s" % r["root"]]
     for c in r["folders"]:
         lines.append("")
@@ -1416,7 +1509,7 @@ def format_overview(r):
         lines.append("")
         lines.append("## study（学习笔记库，%d 篇）" % r["study"]["total"])
         lines.append("- 路径: %s（用 overview study 查看明细）" % r["study"]["root"])
-    return "\n".join(lines)
+    return truncate_output("\n".join(lines), max_chars)
 
 
 def doctor(store="vault"):
