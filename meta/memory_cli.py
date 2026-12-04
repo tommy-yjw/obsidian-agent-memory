@@ -123,6 +123,10 @@ def main(argv=None):
     p.add_argument("--store", default="vault")
     p.add_argument("--json", action="store_true")
 
+    p = sub.add_parser("doctor", help="记忆库健康巡检:断链、已过期、缺 frontmatter、孤岛笔记与待提炼统计")
+    p.add_argument("--store", default="all")
+    p.add_argument("--json", action="store_true")
+
     args = ap.parse_args(argv)
     try:
         if args.cmd == "recall":
@@ -159,6 +163,9 @@ def main(argv=None):
                 print("待提炼(旧→新;提炼=用 remember 写成上层记忆并 --link \"<本slug>:entity:提炼自该记录\"):")
                 for p_ in r["pending"]:
                     print("  %s  [[%s]]  %s" % (p_["date"] or "无日期", p_["slug"], p_["description"]))
+        elif args.cmd == "doctor":
+            r = e.doctor(args.store)
+            print(json.dumps(r, ensure_ascii=False, indent=1) if args.json else e.format_doctor(r))
     except ValueError as ex:
         print("error: %s" % ex, file=sys.stderr)
         return 2

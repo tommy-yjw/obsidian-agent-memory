@@ -12,6 +12,7 @@
     memory_remember(title, folder, description, text, …)   写一条记忆:已知的事实自动跳过,只写新的
     memory_link(src, dst, edge_type, note)                 记一条带类型的边
     memory_distill(store)                                  待提炼清单(Sessions 原始证据)
+    memory_doctor(store)                                   健康巡检(断链/过期/缺字段/孤岛)
     memory_index(store)                                    总索引 / 学习库清单
 
 安全:读取仅限记忆库目录之下。写入只有 memory_remember / memory_link 两个入口,它们把
@@ -111,6 +112,15 @@ def memory_distill(store: str = "vault") -> str:
     已过时失去提炼价值的跳过,不强行提炼。"""
     try:
         return _json(e.distill(store))
+    except ValueError as ex:
+        return "error: %s" % ex
+
+
+@mcp.tool()
+def memory_doctor(store: str = "all") -> str:
+    """记忆库健康巡检:确定性扫描断链 wikilink、已过期笔记、已失效笔记、缺必填 frontmatter、孤岛笔记与待提炼 Sessions。"""
+    try:
+        return e.format_doctor(e.doctor(store))
     except ValueError as ex:
         return "error: %s" % ex
 

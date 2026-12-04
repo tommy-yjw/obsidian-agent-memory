@@ -68,6 +68,7 @@ Agent 跨会话失忆;市面方案大致分四种模式(逐项对比见 [DESIGN.
 | `remember --title --folder --desc --text` | 逐句 4-gram 去重(≥85% 已知跳过,30%–84% 提示疑似口径冲突);支持 `--expires YYYY-MM-DD` 软过期;新事实追加到所属笔记或新建;补 frontmatter;重建索引;回执附"近邻提醒" | LLM 写内容,代码去重落盘 |
 | `link A B <类型> "为什么"` | 记带类型的边(entity / causal / temporal / semantic / supersedes);supersedes 联动旧笔记失效标注 | LLM 判断关系,代码写入 |
 | `distill` | 列出待提炼的 Sessions 原始证据 | 代码检测,LLM 或人提炼 |
+| `doctor` | 确定性健康巡检:扫描断链 `[[wikilink]]`、已过期笔记、已失效笔记、缺必填 frontmatter、孤岛笔记与待提炼数 | 代码巡检,人或 agent 清理 |
 
 ```bash
 $ python3 meta/memory_cli.py remember --title prefer-rg-for-search --folder Patterns \
@@ -87,7 +88,7 @@ $ python3 meta/memory_cli.py remember --title prefer-rg-for-search --folder Patt
 | **Remind** | `UserPromptSubmit` | 把命中的记忆(≤4 篇)注入上下文 |
 | **Nudge** | `UserPromptSubmit`(合并进 Remind) | 用户这句话里有偏好 / 约定 / 决定类陈述时,提醒 agent 本轮写回——**放在提问时而不是回答后**,不多花一轮模型调用 |
 
-任何异常静默放行;每次注入记一行到 `~/.cache/memory_vault_hook/hints.log` 供调阈值。
+任何异常静默放行;同会话内已注入的 slug 不重复塞入上下文,超长粘贴/定时任务(>600字)自动关闭写回提醒并收紧注入以省 token;每次注入记一行到 `~/.cache/memory_vault_hook/hints.log`(超 512 KB 自动轮转)。
 
 ## 站在巨人的肩膀上
 
@@ -139,7 +140,7 @@ export MEMORY_VAULT_ROOT=/path/to/your/vault
 } } }
 ```
 
-**注册 MCP**(任意 MCP 客户端,暴露 8 个工具):
+**注册 MCP**(任意 MCP 客户端,暴露 9 个工具):
 
 ```json
 { "mcpServers": { "memory-vault": { "command": "uv",
@@ -151,7 +152,7 @@ export MEMORY_VAULT_ROOT=/path/to/your/vault
 ## 性能与测试
 
 - **纯 Python 性能**(无外部依赖、不落盘缓存):引擎内置按文件 `(mtime_ns, ctime_ns, size, ino)` 失效的进程内内存缓存(覆盖 `Note`、图谱与去重 4-gram 倒排)和 `_lexical` 子串预过滤。在约 150 篇 / 1 MB 的真实个人库上实测,常驻 MCP 会话单次 `recall` 约 **3–6 ms**、`overview` 约 **1.4 ms**、`read --level L1` 约 **0.9 ms**、`dedupe` 约 **0.7 ms**(短命 CLI 端到端约 40–70 ms)。
-- **59 项回归测试**:固定样例覆盖多词召回、英文单复数、五类关系、Codex 钩子协议,以及 L0/L1/L2 分层读取、目录概览、目录/元数据过滤、白盒检索轨迹、软过期、冲突候选提示与进程内 stat 缓存失效;写操作打在临时样例或副本上,不碰真库。依赖真实语料的效果校准在开源检出里**自动跳过**(样例库中 36 项通过、23 项跳过)。
+- **63 项回归测试**:固定样例覆盖多词召回、英文单复数、五类关系、Codex 钩子协议,以及 L0/L1/L2 分层读取、目录概览、目录/元数据过滤、白盒检索轨迹、软过期、冲突候选提示、跨目录防串台、原子写、`doctor` 健康巡检、同会话钩子去重与进程内 stat 缓存失效;写操作打在临时样例或副本上,不碰真库。依赖真实语料的效果校准在开源检出里**自动跳过**(样例库中 40 项通过、23 项跳过)。
 
 ## 已知边界(何时该换更强的方案)
 

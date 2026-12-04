@@ -68,6 +68,7 @@ This project takes a different position:
 | `remember --title --folder --desc --text` | Sentence-level 4-gram dedup (≥85% skipped as known, 30%–84% surfaced as `possible_conflicts`); supports `--expires YYYY-MM-DD` soft expiration; appends or creates notes, backfills frontmatter, rebuilds index and returns neighbour hints. | The LLM writes the content, code dedups and persists it |
 | `link A B <type> "why"` | Records a typed edge (entity / causal / temporal / semantic / supersedes); `supersedes` propagates an invalidation marker onto the older note. | The LLM judges the relation, code writes it |
 | `distill` | Lists the Sessions that are still raw evidence awaiting distillation. | Code detects, the LLM or a human distils |
+| `doctor` | Deterministic vault health check: scans broken `[[wikilink]]`s, expired/superseded notes, missing frontmatter, orphan notes and pending distill count. | Code checks, human or agent cleans up |
 
 ```bash
 $ python3 meta/memory_cli.py remember --title prefer-rg-for-search --folder Patterns \
@@ -88,7 +89,7 @@ index: rebuilt
 | **Remind** | `UserPromptSubmit` | Injects the matched memories (≤ 4 notes) into the context |
 | **Nudge** | `UserPromptSubmit` (merged into Remind) | When your prompt states a preference, convention or decision, the agent is nudged to write it back this turn — **at prompt time rather than after the answer**, so no extra model call is spent |
 
-Any exception is silently swallowed. Every injection appends one line to `~/.cache/memory_vault_hook/hints.log`, so you can tune the thresholds later.
+Any exception is silently swallowed. Slugs already injected in the same session are skipped to save context tokens, and long pasted/scheduled prompts (>600 chars) suppress write-back nudges and cap hits. Each injection appends one line to `~/.cache/memory_vault_hook/hints.log` (auto-rotated above 512 KB).
 
 ## Standing on the shoulders of giants
 
@@ -140,7 +141,7 @@ export MEMORY_VAULT_ROOT=/path/to/your/vault
 } } }
 ```
 
-**Register the MCP server** (any MCP client, 8 tools):
+**Register the MCP server** (any MCP client, 9 tools):
 
 ```json
 { "mcpServers": { "memory-vault": { "command": "uv",
@@ -152,7 +153,7 @@ export MEMORY_VAULT_ROOT=/path/to/your/vault
 ## Performance & tests
 
 - **Pure-Python performance** (zero third-party dependencies, no on-disk cache): the engine maintains an in-memory cache validated by `(mtime_ns, ctime_ns, size, ino)` for `Note` objects, the link graph and the 4-gram dedup inverted index, plus substring prefiltering in `_lexical`. On a real ~150-note / 1 MB vault, warm MCP calls take roughly **3–6 ms** for `recall`, **1.4 ms** for `overview`, **0.9 ms** for `read --level L1` and **0.7 ms** for `dedupe` (short-lived CLI runs ~40–70 ms end-to-end).
-- **59 regression checks**: fixed fixtures cover multi-term recall, English singular/plural matching, five relation types, the Codex hook protocol, L0/L1/L2 progressive reading, directory overviews, folder/metadata filters, white-box retrieval traces, soft expiration, conflict candidate hints and in-memory stat-cache invalidation. Writes run against temporary fixtures or copies. Real-corpus calibration checks are **skipped automatically** in a sample-only checkout (36 pass, 23 skip).
+- **63 regression checks**: fixed fixtures cover multi-term recall, English singular/plural matching, five relation types, the Codex hook protocol, L0/L1/L2 progressive reading, directory overviews, folder/metadata filters, white-box retrieval traces, soft expiration, conflict candidate hints, cross-folder append isolation, atomic writes, `doctor` health checks, per-session hook dedup and in-memory stat-cache invalidation. Writes run against temporary fixtures or copies. Real-corpus calibration checks are **skipped automatically** in a sample-only checkout (40 pass, 23 skip).
 
 ## Known limits (when to move to something stronger)
 
