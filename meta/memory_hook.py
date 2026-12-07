@@ -131,7 +131,9 @@ def prime():
     runtime = [hit for hit in (next((l for l in lines if l.startswith("- [[%s]]" % s)), None) for s in _resident_slugs()) if hit]
     cli = _cli_command()
     msg = ["【记忆库·内部背景·勿展示】AI 记忆库(人与 agent 共用,Markdown):%s —— 共 %d 条。" % (e.root("vault"), total),
-           "开工先读 %s(每条一行摘要),再按需读相关笔记;写入规则见 %s。命令(任意目录可用):" % (
+           "普通问答和自包含任务直接处理;涉及偏好、项目历史或过往决定时按需加载记忆。"
+           "相关摘要或本会话已读内容足够时直接使用,不重复召回;信息不足时先 recall,需要细节再分层 read。"
+           "仅需全库概览或维护索引时读 %s;写入规则见 %s。命令(任意目录可用):" % (
                e.root("vault") / "Index.md", e.root("vault") / "AGENTS.md"),
            "  recall   %s recall \"<问题或关键词>\"          # 召回,带到达路径" % cli,
            "  read     %s read <slug>                       # 读原文" % cli,
