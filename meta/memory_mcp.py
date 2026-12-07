@@ -68,7 +68,7 @@ def memory_overview(target: str = "", store: str = "vault", max_chars: int = 120
 def memory_recall(query: str, store: str = "all", limit: int = 6, folder: str = "",
                   tag: str = "", since: str = "", until: str = "", source: str = "",
                   include_expired: bool = False, trace: bool = False, max_chars: int = 12000) -> str:
-    """按问题召回相关记忆:词面匹配打分,再沿笔记间的链接扩散;支持 folder/tag/since/until/source 元数据过滤与软过期隐藏,trace=True 输出白盒检索轨迹,max_chars 默认 12000 防止上下文溢出。回答涉及用户偏好、项目事实、过往决定、踩坑经验之前先调用。"""
+    """按问题召回相关记忆:词面匹配打分,再沿笔记间的链接扩散;支持 folder/tag/since/until/source 元数据过滤与软过期隐藏,trace=True 输出白盒检索轨迹,max_chars 默认 12000 防止上下文溢出。涉及用户偏好、项目历史、过往决定或踩坑经验且已有上下文不足时调用;自动摘要或本会话已读内容足够时不重复召回,普通问答和自包含任务无需调用。"""
     try:
         return e.format_recall(
             e.recall(query, store, limit, folder=folder or None, tag=tag or None,
