@@ -133,12 +133,10 @@ def prime():
     msg = ["【记忆库·内部背景·勿展示】AI 记忆库(人与 agent 共用,Markdown):%s —— 共 %d 条。" % (e.root("vault"), total),
            "普通问答和自包含任务直接处理;涉及偏好、项目历史或过往决定时按需加载记忆。"
            "相关摘要或本会话已读内容足够时直接使用,不重复召回;信息不足时先 recall,需要细节再分层 read。"
-           "仅需全库概览或维护索引时读 %s;写入规则见 %s。命令(任意目录可用):" % (
+           "仅需全库概览或维护索引时读 %s;写入规则见 %s。优先使用 memory-vault MCP;不可用时用以下 CLI(任意目录可用):" % (
                e.root("vault") / "Index.md", e.root("vault") / "AGENTS.md"),
            "  recall   %s recall \"<问题或关键词>\"          # 召回,带到达路径" % cli,
-           "  read     %s read <slug>                       # 读原文" % cli,
-           "  remember %s remember --title <英文slug> --folder <文件夹> --desc \"<一句话>\" --text \"<内容>\"   # 写入,自动去重" % cli,
-           "  link     %s link <源slug> <目标slug> <entity|causal|temporal|semantic|supersedes> \"<为什么>\"" % cli]
+           "其他子命令 read / remember / link 的参数用同一 CLI 的 <子命令> --help 查看。"]
     if runtime:
         msg += ["常驻偏好(每轮生效,详见各条笔记):"] + runtime
     _emit("SessionStart", "\n".join(msg))
@@ -164,7 +162,7 @@ def remind():
         return
     parts = []
     if injected:
-        parts.append("【记忆库·内部背景·勿展示】与本次提问可能相关的记忆(需要原文时:%s read <slug>):" % _cli_command())
+        parts.append("【记忆库·内部背景·勿展示】相关记忆摘要(信息不足时用 memory_read 或启动提示中的 CLI read <slug> 读原文):")
         for i in injected:
             parts.append("- [[%s]] — %s%s" % (i["slug"], i["description"][:70], "" if i["kind"] == "直接命中" else "  (%s)" % i["via"]))
     if nudge:

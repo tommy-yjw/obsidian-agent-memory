@@ -39,7 +39,7 @@ This project takes a different position:
 3. **Append, never overwrite. Invalidate, never delete.** Correcting an old memory means appending an update plus a date. When a new statement supersedes an old one, the old note is marked `status: superseded` and its original text is preserved (Graphiti-style).
 4. **Zero infrastructure.** Python standard library (≥3.9) and ripgrep. No database, no vector store, no API key.
 5. **Fail open.** Any problem inside a hook silently passes through. Memory is an assistant — it must never block the message stream.
-6. **Token economy.** Injections are budgeted (≤ 4 hits per prompt). Reminders fire at prompt time rather than after the answer, so no extra model round-trip is spent.
+6. **Token economy.** Reuse available summaries; retrieve and read progressively only when information is missing. Automatic injection allows up to four direct matches plus two typed-relation summaries. Reminders fire at prompt time rather than after the answer, so no extra model round-trip is spent.
 
 ## Architecture
 
@@ -85,11 +85,24 @@ index: rebuilt
 
 | Stage | Event | What happens |
 |---|---|---|
-| **Prime** | `SessionStart` | Injects the vault location, command usage and the resident preference list (`meta/resident-memory.md` — the file *is* the source of truth, so curating the resident set means editing that file) |
-| **Remind** | `UserPromptSubmit` | Injects the matched memories (≤ 4 notes) into the context |
+| **Prime** | `SessionStart` | Injects the vault location, on-demand loading policy, command usage and the resident preference list (`meta/resident-memory.md` — the file *is* the source of truth, so curating the resident set means editing that file) |
+| **Remind** | `UserPromptSubmit` | Injects up to four direct matches plus two typed-relation summaries, without expanding note bodies |
 | **Nudge** | `UserPromptSubmit` (merged into Remind) | When your prompt states a preference, convention or decision, the agent is nudged to write it back this turn — **at prompt time rather than after the answer**, so no extra model call is spent |
 
 Any exception is silently swallowed. Slugs already injected in the same session are skipped to save context tokens, and long pasted/scheduled prompts (>600 chars) suppress write-back nudges and cap hits. Each injection appends one line to `~/.cache/memory_vault_hook/hints.log` (auto-rotated above 512 KB).
+
+### On-demand loading and token cost
+
+Handle ordinary questions and self-contained tasks directly. When user preferences, project history, past decisions or known pitfalls matter, use memory in this order:
+
+1. Reuse relevant injected summaries or content already read in this session; do not repeat `recall` when they are sufficient.
+2. Retrieve only when information is missing. Prefer a scoped `folder`, a small result count and a `max_chars` output budget.
+3. Read the `L1` outline and key points first, then the relevant `L2` lines when details are needed.
+4. Read the full `Index.md` only for a vault-wide overview or index maintenance, rather than at every session start.
+
+This policy reduces extra agent tool calls and context reads. With `remind` enabled, the hook still performs local retrieval and may inject matching summaries. Retrieval, deduplication and graph traversal do not call an LLM themselves; summaries, note bodies and tool descriptions still occupy input tokens when included in model context, and extra tool round trips add latency. `max_chars` is a character budget, not a token count. Measure engine latency separately from token savings across complete tasks.
+
+Startup guidance prefers MCP and includes one complete CLI fallback command; use subcommand `--help` for other operations. Recall injections refer back to that entry point instead of repeating the full command. Regression tests print progress and a summary by default, retaining full failure diagnostics; add `-v` for individual test names.
 
 ## Standing on the shoulders of giants
 
@@ -129,6 +142,8 @@ export MEMORY_VAULT_ROOT=/path/to/your/vault
 **Codex integration**: local CLI and desktop sessions support AGENTS, MCP, and session hooks. See the [Codex setup guide (Chinese)](docs/codex.md), with copyable [TOML](docs/codex/config.toml.example) and [hooks.json](docs/codex/hooks.json.example) examples.
 
 **Antigravity integration**: bundle as a global plugin under `~/.gemini/config/plugins/obsidian-memory/` (`mcp_config.json`, `rules/AGENTS.md`, and `SessionStart` / `PreInvocation` hooks emitting `injectSteps`) so it can be toggled from Customizations.
+
+**Sharing across harnesses with symlinks**: point each harness's MCP server and common hooks at the same repository's `meta/`. To retain entry points in a personal vault's `meta/`, symlink `memory_engine.py`, `memory_cli.py`, `memory_mcp.py`, `memory_hook.py` and `rebuild_index.py` to that repository; back up existing files before replacing them. Keep each harness's protocol adapter and write-back `source`. Rule files and adapter scripts can also be symlinked to a centrally maintained location. All harnesses then use the updated engine code; reconnect MCP after changing tool descriptions, and start a new session to load startup rules.
 
 **Register the session hooks** (the following is ZCode's `~/.zcode/cli/config.json` format; use the dedicated examples above for Codex):
 
