@@ -283,10 +283,10 @@
     </g>
   </g>
   <text x="900" y="880" font-size="16" font-weight="700" fill="#0B5A4F">会话钩子</text>
-  <text x="900" y="899" font-size="12" fill="#3F7A6E">Prime / Remind / Nudge 三段生命周期</text>
+  <text x="900" y="899" font-size="12" fill="#3F7A6E">启动提示 + 按需召回</text>
   <text x="848" y="932" font-size="12" fill="#12463E" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace">SessionStart → 注入库位置与常驻清单</text>
-  <text x="848" y="954" font-size="12" fill="#12463E" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace">UserPromptSubmit → 注入命中记忆(≤4 篇)</text>
-  <text x="848" y="974" font-size="11.5" fill="#4C8478">提醒放在提问时,不多花一轮调用</text>
+  <text x="848" y="954" font-size="12" fill="#12463E" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace">按需 → agent 主动调用 memory_recall</text>
+  <text x="848" y="974" font-size="11.5" fill="#4C8478">连续对话复用上下文,不逐轮检索</text>
 
   <!-- ══════════ 图例 ══════════ -->
   <g>
