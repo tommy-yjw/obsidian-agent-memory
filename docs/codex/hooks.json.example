@@ -10,17 +10,6 @@
           }
         ]
       }
-    ],
-    "UserPromptSubmit": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "env MEMORY_VAULT_ROOT='/absolute/path/obsidian-agent-memory' MEMORY_STUDY_ROOT='/absolute/path/obsidian-agent-memory/study' python3 '/absolute/path/obsidian-agent-memory/meta/memory_hook.py' remind",
-            "timeout": 4
-          }
-        ]
-      }
     ]
   }
 }

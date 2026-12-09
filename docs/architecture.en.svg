@@ -280,10 +280,10 @@
     </g>
   </g>
   <text x="900" y="880" font-size="16" font-weight="700" fill="#0B5A4F">Session hooks</text>
-  <text x="900" y="899" font-size="12" fill="#3F7A6E">Prime / Remind / Nudge lifecycle</text>
+  <text x="900" y="899" font-size="12" fill="#3F7A6E">Startup hints + on-demand retrieval</text>
   <text x="848" y="932" font-size="12" fill="#12463E" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace">SessionStart → vault + resident set</text>
-  <text x="848" y="954" font-size="12" fill="#12463E" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace">UserPromptSubmit → matched memories</text>
-  <text x="848" y="974" font-size="11.5" fill="#4C8478">Reminders fire on prompt — no extra model call</text>
+  <text x="848" y="954" font-size="12" fill="#12463E" font-family="'SF Mono', ui-monospace, Menlo, Consolas, monospace">On demand → agent calls memory_recall</text>
+  <text x="848" y="974" font-size="11.5" fill="#4C8478">Reuse context during continuous conversations</text>
 
   <!-- ══════════ Legend ══════════ -->
   <g>

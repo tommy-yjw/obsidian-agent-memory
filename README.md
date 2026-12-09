@@ -39,7 +39,7 @@ Agent 跨会话失忆;市面方案大致分四种模式(逐项对比见 [DESIGN.
 3. **追加而非覆盖,失效而非删除**——纠正旧记忆 = 追加更新 + 日期;新口径使旧口径失效时打 `status: superseded` 并保留原文(Graphiti 式)
 4. **零基础设施**——只用 Python 标准库(≥3.9)+ ripgrep;不用数据库、不用向量库、不需要 API key
 5. **fail-open**——钩子出任何问题都静默放行,记忆是辅助,绝不挡消息流
-6. **token 经济**——优先复用已有摘要,信息不足再召回和分层读取;自动注入最多 4 条直接命中 + 2 条带类型关联摘要;提醒放在提问时而非回答后(不多花一轮模型调用)
+6. **token 经济**——优先复用已有摘要,信息不足再召回和分层读取;默认只在 SessionStart 注入常驻偏好,连续对话由 agent 按信息缺口主动调用 MCP,避免每轮自动检索
 
 ## 架构
 
@@ -85,10 +85,10 @@ $ python3 meta/memory_cli.py remember --title prefer-rg-for-search --folder Patt
 | 阶段 | 事件 | 做什么 |
 |---|---|---|
 | **Prime** | `SessionStart` | 注入记忆库位置、按需加载规则、命令用法和常驻偏好清单(`meta/resident-memory.md`——文件是事实源,增删条目即改常驻集合) |
-| **Remind** | `UserPromptSubmit` | 注入最多 4 条直接命中 + 2 条带类型关联摘要,不自动展开笔记正文 |
-| **Nudge** | `UserPromptSubmit`(合并进 Remind) | 用户这句话里有偏好 / 约定 / 决定类陈述时,提醒 agent 本轮写回——**放在提问时而不是回答后**,不多花一轮模型调用 |
+| **Remind（可选）** | `UserPromptSubmit` | 旧版 `remind` 可注入最多 4 条直接命中 + 2 条带类型关联摘要;默认不注册,改由 agent 按需调用 MCP |
+| **Nudge（可选）** | 合并进旧版 Remind | 可附偏好 / 约定 / 决定类陈述的写回提醒;默认由 agent 判断是否写回 |
 
-任何异常静默放行;同会话内已注入的 slug 不重复塞入上下文,超长粘贴/定时任务(>600字)自动关闭写回提醒并收紧注入以省 token;每次注入记一行到 `~/.cache/memory_vault_hook/hints.log`(超 512 KB 自动轮转)。
+任何异常静默放行。可选的旧版 `remind` 保留会话内去重、超长输入收紧注入及本地日志功能;这些能力不要求默认逐轮运行。
 
 ### 按需加载与 token 开销
 
@@ -99,7 +99,7 @@ $ python3 meta/memory_cli.py remember --title prefer-rg-for-search --folder Patt
 3. 需要细节时先读 `L1` 要点与目录,再按行读取相关 `L2` 正文。
 4. 只有需要全库概览或维护索引时才读完整 `Index.md`,不作为每次开工的必读项。
 
-这套规则减少 agent 的额外工具调用和上下文读取。启用 `remind` 时,钩子仍会做本地检索并可能注入命中摘要。检索、去重和图遍历本身不调用大模型;摘要、正文及工具描述进入模型上下文后仍占输入 token,额外工具往返也有耗时。`max_chars` 是字符预算,不是 token 计数;引擎耗时与完整任务的 token 节省需要分别测量。
+这套规则减少 agent 的额外工具调用和上下文读取。默认不注册逐轮 `remind` 钩子;连续对话优先复用当前上下文,只有信息不足时才调用 `memory_recall`。手动运行 `memory_hook.py remind` 仍可用于协议测试或明确需要的接入。检索、去重和图遍历本身不调用大模型;摘要、正文及工具描述进入模型上下文后仍占输入 token,工具往返也有耗时。`max_chars` 是字符预算,不是 token 计数;引擎耗时与完整任务的 token 节省需要分别测量。
 
 启动提示优先指向 MCP,只保留一条完整 CLI 回退命令,其他子命令按需查 `--help`;每轮召回复用该入口,不重复注入完整命令。回归测试默认输出进度与汇总,失败仍显示完整错误;需要逐项名称时加 `-v`。
 
@@ -140,7 +140,7 @@ export MEMORY_VAULT_ROOT=/path/to/your/vault
 
 **Codex 接入**:已支持本地 CLI / 桌面端的 AGENTS、MCP 和会话钩子。按 [Codex 接入指南](docs/codex.md)配置,内附可复制的 TOML / hooks.json 示例。
 
-**Antigravity 接入**:可打包为全局插件 `~/.gemini/config/plugins/obsidian-memory/`（内置 `mcp_config.json`、`rules/AGENTS.md` 与适配 `SessionStart` / `PreInvocation` `injectSteps` 协议的钩子脚本），在 Customizations 页面一键启停。
+**Antigravity 接入**:可打包为全局插件 `~/.gemini/config/plugins/obsidian-memory/`（内置 `mcp_config.json`、`rules/AGENTS.md` 与适配 `injectSteps` 协议的钩子脚本），在 Customizations 页面一键启停。默认只注册 `SessionStart` 的 `prime`,不注册 `PreInvocation` 的 `remind`。
 
 **多 harness 共用与软链**:各端的 MCP 和通用钩子统一引用同一仓库的 `meta/`。如需在个人 vault 的 `meta/` 保留入口,可将 `memory_engine.py`、`memory_cli.py`、`memory_mcp.py`、`memory_hook.py`、`rebuild_index.py` 五个文件软链到该仓库;替换已有文件前先备份。各端保留自己的协议适配和写入 `source`,规则文件与适配脚本也可软链到集中维护的位置。引擎更新后各端共用新代码;修改 MCP 工具描述后需重连 MCP,启动规则在新会话中加载。
 
@@ -149,11 +149,11 @@ export MEMORY_VAULT_ROOT=/path/to/your/vault
 ```json
 { "hooks": { "enabled": true, "events": {
   "SessionStart": [{ "hooks": [{ "type": "process", "command": "/usr/bin/env",
-    "args": ["python3", "<仓库路径>/meta/memory_hook.py", "prime"], "timeoutMs": 4000 }] }],
-  "UserPromptSubmit": [{ "hooks": [{ "type": "process", "command": "/usr/bin/env",
-    "args": ["python3", "<仓库路径>/meta/memory_hook.py", "remind"], "timeoutMs": 4000 }] }]
+    "args": ["python3", "<仓库路径>/meta/memory_hook.py", "prime"], "timeoutMs": 4000 }] }]
 } } }
 ```
+
+默认只注册 `SessionStart`。已有接入只移除调用 `memory_hook.py remind` 的钩子,保留同事件的其他钩子。连续对话复用上下文;信息不足时由 agent 主动调用 MCP `memory_recall`。
 
 **注册 MCP**(任意 MCP 客户端,暴露 9 个工具):
 
