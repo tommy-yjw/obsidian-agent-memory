@@ -23,7 +23,7 @@ TAM 用异步 LLM 管线逐会话做 L0→L3 蒸馏,效果最好,但每轮烧 to
 - **待提炼检测**(`distill`):纯图计算——Sessions 笔记无上层入边 = 未提炼。LLM 判断留给定时回顾任务(批次摊薄成本)
 - **提炼完成标记**:溯源边(`Entities → Sessions`,note="提炼自该记录")建立即自动移出清单——溯源与状态是同一件事,不做旁路日志
 - **失效检测**(`superseded()` / `expired()`):读 frontmatter `status` 与 `expires` 两个字段,零成本;过期笔记在 `recall` 默认隐藏、`read` 原文仍可读(借鉴 Mem0 `expiration_date`)
-- **冲突与近邻发现**(remember 回执):4-gram 重合 30%~84% 标为 `possible_conflicts`(Mem0 `ADD/UPDATE/NOOP` 裁决的零 LLM 版),近邻复用 recall 融合,代码找候选、LLM 决定怎么处理
+- **冲突与近邻发现**(remember 回执):相同句子才跳过,不同句子 4-gram 重合 ≥30% 标为 `possible_conflicts`,包括高度相似的否定、数字和版本更正;近邻复用 recall 融合,代码找候选、LLM 决定怎么处理
 - **相对时间守门**(SimpleMem 启发):`remember` 写入前用确定性正则检测未锚定绝对日期的相对时间词(今天/昨天/本周/下周等),默认在回执发 `warnings`,传 `--anchor-time` 自动补绝对日期锚点,防止隔几周后语义腐化
 - **L0/L1 渐进概览与输出预算**(`read --level L0|L1`、`overview`、`--max-chars`):借鉴 OpenViking 的三层加载与 Scroll/Context Folding 的输出护栏,确定性按需生成结构目录并统一限制工具返回字符上限(MCP 默认 12000 字符),防止记忆工具本身撑爆上下文
 

@@ -1,0 +1,69 @@
+{
+  "notes": [
+    {
+      "slug": "file-search-policy",
+      "folder": "Patterns",
+      "description": "文件检索优先使用 rg",
+      "body": "查找本地文件时应使用 ripgrep，避免依赖目录全量遍历。"
+    },
+    {
+      "slug": "deployment-state",
+      "description": "服务运行配置",
+      "body": "交付服务已经迁移到独立容器网络，入口统一经过网关。"
+    },
+    {
+      "slug": "gateway-current",
+      "folder": "Patterns",
+      "description": "Orion 网关当前限流配置",
+      "body": "Orion 网关使用令牌桶限流。",
+      "relations": [{"to": "gateway-legacy", "type": "supersedes", "note": "令牌桶替代固定窗口"}]
+    },
+    {
+      "slug": "gateway-legacy",
+      "folder": "Patterns",
+      "description": "Orion 网关历史限流配置",
+      "body": "Orion 网关使用固定窗口限流。",
+      "status": "superseded"
+    },
+    {
+      "slug": "project-history",
+      "description": "项目变更记录",
+      "source": "OtherAgent",
+      "body": "Aurorabase 最初只提供单实例部署方式。\n\n**2026-12-06 追加**(来源:Codex):\n- Zephyrlatest 已经部署到全新的隔离执行环境。"
+    },
+    {
+      "slug": "expired-workshop",
+      "description": "Zephyr 临时联调环境",
+      "body": "Zephyr 临时联调环境已经完成使用。",
+      "expires": "2020-01-01"
+    },
+    {
+      "slug": "network-connection",
+      "description": "Network connection setup",
+      "body": "Network connection setup uses a dedicated network bridge."
+    },
+    {
+      "slug": "database-backup",
+      "description": "数据库备份与恢复",
+      "body": "数据库备份每天执行一次并记录恢复检查结果。"
+    }
+  ],
+  "cases": [
+    {"query": "搜索文件应该用什么", "expected": ["file-search-policy"]},
+    {"query": "查找文件用什么", "expected": ["file-search-policy"]},
+    {"query": "文件检索优先使用什么", "expected": ["file-search-policy"]},
+    {"query": "交付服务已经迁移到独立容器网络", "expected": ["deployment-state"]},
+    {"query": "network connections", "expected": ["network-connection"]},
+    {"query": "Orion 网关限流", "expected": ["gateway-current"], "filters": {"folder": "Patterns"}, "store": "vault"},
+    {"query": "Zephyrlatest", "expected": ["project-history"], "filters": {"since": "2026-12-01", "source": "Codex"}},
+    {"query": "Aurorabase", "expected": ["project-history"], "filters": {"until": "2026-02-01", "source": "OtherAgent"}},
+    {"query": "Zephyrlatest", "expected": [], "filters": {"until": "2026-02-01"}},
+    {"query": "Aurorabase", "expected": [], "filters": {"since": "2026-12-01", "source": "Codex"}},
+    {"query": "Zephyr 临时联调环境", "expected": [], "forbidden": ["expired-workshop"]},
+    {"query": "好的", "expected": []},
+    {"query": "开始吧", "expected": []},
+    {"query": "今天天气怎么样", "expected": []},
+    {"query": "可以集成他的优点", "expected": []},
+    {"query": "这个项目叫什么名字", "expected": []}
+  ]
+}

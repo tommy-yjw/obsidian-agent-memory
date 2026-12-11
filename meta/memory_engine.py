@@ -16,8 +16,13 @@ Sessions/ 笔记里的链接另派生为 temporal 边(带日期)。
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import datetime
+import functools
+import hashlib
+import inspect
 import io
+import json
 import math
 import os
 import pathlib
@@ -25,12 +30,14 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
+import uuid
 from collections import Counter
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+sys.path.insert(0, str(pathlib.Path(__file__).absolute().parent))
 from rebuild_index import parse_kv, split_frontmatter  # noqa: E402  解析只留一份实现
 
-REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+REPO_ROOT = pathlib.Path(__file__).absolute().parent.parent
 DEFAULT_ROOTS = {"vault": REPO_ROOT, "study": REPO_ROOT / "study"}
 FOLDERS = {  # 文件夹 → (中文类型, 用作 tag)
     "Entities": "语义记忆",
@@ -52,6 +59,7 @@ EXCLUDES = ["!.obsidian", "!.git", "!.trash", "!**/.workbuddy/**"]
 WIKILINK = re.compile(r"\[\[([^\]\n]+?)\]\]")
 MDLINK = re.compile(r"\[[^\]\n]+\]\(([^)\s]+?\.md)(?:#[^)]*)?\)")
 _DATE = re.compile(r"(\d{4}-\d{2}-\d{2})")
+_APPEND_HEADER = re.compile(r"^\*\*(\d{4}-\d{2}-\d{2}) 追加\*\*[（(]来源[:：](.*)[）)][:：]\s*$", re.M)
 _ABS_DATE = re.compile(r"\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?")
 _REL_TIME_DAY_OFFSET = {
     "前天": -2,
@@ -148,6 +156,129 @@ def _today():
     return datetime.date.today().isoformat()
 
 
+_EVENT_DEPTH = contextvars.ContextVar("memory_event_depth", default=0)
+_EVENT_CONTEXT = contextvars.ContextVar("memory_event_context", default={})
+
+
+@contextlib.contextmanager
+def observation_context(session_id=None, request_id=None):
+    """Attach caller identifiers to events without changing operation results."""
+    context = dict(_EVENT_CONTEXT.get())
+    for key, value in (("session_id", session_id), ("request_id", request_id)):
+        if value is not None:
+            context[key] = value
+    token = _EVENT_CONTEXT.set(context)
+    try:
+        yield
+    finally:
+        _EVENT_CONTEXT.reset(token)
+
+
+def _event_identifier(key):
+    value = _EVENT_CONTEXT.get().get(key, os.environ.get("MEMORY_" + key.upper()))
+    # Persist opaque identifiers only, never caller-supplied session text.
+    return hashlib.sha256(value.encode("utf-8")).hexdigest() if isinstance(value, str) and value else None
+
+
+def _observe(operation):
+    """Record outermost operations locally, without questions, bodies or exception text."""
+    def decorate(fn):
+        signature = inspect.signature(fn)
+
+        @functools.wraps(fn)
+        def wrapped(*args, **kwargs):
+            if _EVENT_DEPTH.get() or os.environ.get("MEMORY_EVENTS_DISABLED") == "1":
+                return fn(*args, **kwargs)
+            token = _EVENT_DEPTH.set(1)
+            started = time.perf_counter()
+            result, status = None, "ok"
+            try:
+                result = fn(*args, **kwargs)
+                return result
+            except Exception:
+                status = "error"
+                raise
+            finally:
+                elapsed = round((time.perf_counter() - started) * 1000, 3)
+                _EVENT_DEPTH.reset(token)
+                try:
+                    if root("vault").is_dir():
+                        params = signature.bind(*args, **kwargs)
+                        params.apply_defaults()
+                        _record_event(operation, params.arguments, result, status, elapsed)
+                except Exception:
+                    pass  # Observability must never change operation results or errors.
+        return wrapped
+    return decorate
+
+
+def _record_event(operation, params, result, status, elapsed):
+    now = datetime.datetime.now().astimezone()
+    event = {"v": 1, "id": uuid.uuid4().hex, "time": now.isoformat(timespec="milliseconds"),
+             "operation": operation, "status": status, "duration_ms": elapsed,
+             "client": os.environ.get("MEMORY_CLIENT", "unknown")[:40], "notes": [],
+             "request_id": _event_identifier("request_id") or uuid.uuid4().hex,
+             "session_id": _event_identifier("session_id")}
+    seen = set()
+
+    def add(path, store=None, **fields):
+        resolved = pathlib.Path(path).resolve()
+        store = store or _store_of_path(resolved)
+        relative = resolved.relative_to(root(store).resolve()).as_posix()
+        if (store, relative) not in seen:
+            seen.add((store, relative))
+            event["notes"].append(dict(store=store, path=relative, **fields))
+
+    if status == "ok" and operation in ("recall", "inject"):
+        for item in result["items"]:
+            fields = {key: item[key] for key in ("kind", "score") if key in item}
+            add(item["path"], item["store"], **fields)
+        if operation == "recall":
+            trace = result.get("trace", {})
+            event["retrieval"] = {k: trace.get(k, 0) for k in ("scanned", "lexical_candidates", "seeds")}
+        else:
+            event["injection_kind"] = params["kind"]
+    elif status == "ok" and operation == "read":
+        event["level"] = (params["level"] or "L2").strip().upper()
+        event["output_chars"] = len(result)
+        if result.startswith("not_found:"):
+            event["status"] = "not_found"
+        else:
+            path = params["path"]
+            if "/" not in path and not path.endswith(".md"):
+                # read(slug) has already populated this cache; do not scan notes again.
+                cached = [entry[1] for entry in _NOTE_CACHE.values()
+                          if entry[1].slug == path and entry[1].store == params["store"]
+                          and entry[1].path.parent.parent == root(params["store"])]
+                if len(cached) == 1:
+                    add(cached[0].path, params["store"])
+            else:
+                add(resolve_read(path, params["store"]))
+    elif status == "ok":
+        event["action"] = result.get("action")
+        event["dry_run"] = result.get("dry_run", False)
+        if result.get("path"):
+            add(result["path"])
+        if operation == "link" and result.get("superseded_marked"):
+            add(resolve_read(params["dst"], params.get("store") or "vault"))
+    runtime = root("vault") / ".memory-runtime"
+    directory = runtime / "events"
+    directory.mkdir(parents=True, exist_ok=True)
+    with _write_lock(lock_path=runtime / ".events.lock"):
+        with (directory / (now.strftime("%Y-%m") + ".jsonl")).open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n")
+
+
+def record_injection(items, kind="resident"):
+    """Observe already-emitted summaries; never retrieve or read notes to count them."""
+    if os.environ.get("MEMORY_EVENTS_DISABLED") == "1" or not items:
+        return
+    try:
+        _record_event("inject", {"kind": kind}, {"items": items}, "ok", 0)
+    except Exception:
+        pass  # An emitted hook context must not fail because its event could not be saved.
+
+
 def fm_scalar(fm, *keys):
     """取 frontmatter 里第一个出现的标量字段;容忍 >- 折叠块。"""
     for key in keys:
@@ -208,7 +339,7 @@ def _parse_iso_date(val, label):
 
 class Note:
     __slots__ = ("store", "path", "text", "fm", "body", "slug", "title", "description",
-                 "_lower", "_date", "_tags", "_source", "_expires", "_stoks", "_meta_cjk", "_superseded", "_sig")
+                 "_lower", "_date", "_tags", "_source", "_expires", "_stoks", "_meta_cjk", "_superseded", "_sig", "_entries", "_body_cjk")
 
     def __init__(self, store, path, text, sig=None):
         self.store = store
@@ -228,6 +359,8 @@ class Note:
         self._meta_cjk = None
         self._superseded = None
         self._sig = sig
+        self._entries = None
+        self._body_cjk = None
 
     @property
     def folder(self):
@@ -253,6 +386,17 @@ class Note:
         if self._source is None:
             self._source = fm_scalar(self.fm, "source") or ""
         return self._source
+
+    def entries(self):
+        if self._entries is None:
+            markers = list(_APPEND_HEADER.finditer(self.body))
+            self._entries = [{"date": self.date(), "source": self.source(),
+                              "text": self.body[:markers[0].start()] if markers else self.body}]
+            for index, marker in enumerate(markers):
+                end = markers[index + 1].start() if index + 1 < len(markers) else len(self.body)
+                self._entries.append({"date": marker.group(1), "source": marker.group(2),
+                                      "text": self.body[marker.end():end]})
+        return self._entries
 
     def expires(self):
         """可选有效期(YYYY-MM-DD,借鉴 Mem0 expiration_date);空字符串表示永不过期。"""
@@ -286,6 +430,11 @@ class Note:
         if self._meta_cjk is None:
             self._meta_cjk = _cjk_of((self.slug + " " + self.description).lower())
         return self._meta_cjk
+
+    def body_cjk(self):
+        if self._body_cjk is None:
+            self._body_cjk = "\n".join(_cjk_of(line) for line in self.body.splitlines())
+        return self._body_cjk
 
 
 def notes(store="all"):
@@ -449,12 +598,14 @@ CJK_STOP = [  # 提问模板和陈述偏好时的套话:匹配中文前先去掉
     "是否", "如何", "怎么", "什么", "哪些", "哪个", "差不多", "区别", "差距",
     "现在", "之前", "之后", "以后", "当前", "这个", "那个", "这些", "那些", "的话",
     "帮我", "给我", "看看", "看一下", "说一下", "讲讲", "聊聊", "吗", "呢", "啊", "吧",
+    "可以集成",
     "不要再", "一律用", "一律", "每次都", "必须", "优先", "要求", "记住",
 ]
 
 
 def _cjk_of(s):
-    return "".join(re.findall(r"[\u4e00-\u9fff]+", s)).replace("的", "")  # "的"是纯功能字,带着它匹配会把"的优点"当成短语
+    text = "".join(re.findall(r"[\u4e00-\u9fff]+", s)).replace("的", "")
+    return text.replace("搜索", "检索").replace("查找", "检索")
 
 
 def _ascii_token(word):
@@ -506,6 +657,8 @@ def _lexical(ns, tok):
     stoks = [n.slug_tokens() for n in ns]
     metas = [(n.slug + " " + n.description).lower() for n in ns]
     lows = [n.lower() for n in ns]
+    cjk_metas = [n.meta_cjk() for n in ns]
+    cjk_bodies = [n.body_cjk() for n in ns] if q_cjk else []
     phrase_df = {}
     w_slug, w_body, df_body, body_hits = {}, {}, {}, {}
     for t in list(words):
@@ -539,13 +692,31 @@ def _lexical(ns, tok):
                 ev.append((2.0, "摘要含 %s" % t))
             if body_hit:
                 ev.append((w_body[t], "正文含 %s(仅 %d 篇提到)" % (t, df_body[t])))
-        for p in _phrases(q_cjk, n.meta_cjk()):
+        meta_phrases = _phrases(q_cjk, n.meta_cjk())
+        for p in meta_phrases:
             df = phrase_df.get(p)
             if df is None:
-                df = sum(1 for m in metas if p in m)
+                df = sum(1 for metadata in cjk_metas if p in metadata)
                 phrase_df[p] = df
             rare = max(0.0, min(1.0, math.log10(n_notes / max(1, 3 * df))))
             ev.append((min(4.5, 0.9 * len(p) * rare), "摘要含「%s」" % p))
+        phrase_chars = sum(map(len, meta_phrases))
+        positions = [n.meta_cjk().find(phrase) for phrase in meta_phrases]
+        nearby_phrases = len(positions) >= 2 and max(position + len(phrase) for position, phrase in zip(positions, meta_phrases)) - min(positions) <= phrase_chars + 2
+        if nearby_phrases and phrase_chars >= 4:
+            combined_df = sum(1 for metadata in cjk_metas if all(phrase in metadata for phrase in meta_phrases))
+            if combined_df <= 4:
+                ev.append((3.6, "摘要同时含「%s」" % "」「".join(meta_phrases)))
+        if q_cjk:
+            body_phrases = [phrase for phrase in _phrases(q_cjk, cjk_bodies[idx], 1)
+                            if len(phrase) >= 4 and phrase not in n.meta_cjk()]
+            for phrase in body_phrases:
+                cache_key = ("body", phrase)
+                if cache_key not in phrase_df:
+                    phrase_df[cache_key] = sum(1 for body in cjk_bodies if phrase in body)
+                body_df = phrase_df[cache_key]
+                weight = 3.6 if body_df <= 4 else idf(body_df) * 0.75
+                ev.append((weight, "正文含「%s」(%d篇提到)" % (phrase, body_df)))
         bt = sum(1 for x in tri if x in low)
         if bt:
             ev.append((min(1.5, bt * 0.15), "正文命中 %d 个三字片段" % bt))
@@ -582,6 +753,7 @@ def _parse_tags_filter(tag):
     return out or None
 
 
+@_observe("recall")
 def recall(query, store="all", limit=6, min_score=3.5, hops=2, decay=0.6, expand_seeds=4,
            folder=None, tag=None, since=None, until=None, source=None, include_expired=False):
     """图遍历 + 词面匹配,两份排名用 RRF 融合。过不了门槛的不算种子。
@@ -626,25 +798,30 @@ def recall(query, store="all", limit=6, min_score=3.5, hops=2, decay=0.6, expand
     if not ns or not (query or "").strip():
         return empty
     by_key = {n.key: n for n in ns}
+    entry_scope = bool(since_d or until_d or source_q)
+    matched_entries = {}
+    if entry_scope:
+        for n in ns:
+            matched_entries[n.key] = [
+                entry for entry in n.entries()
+                if (not since_d or entry["date"] and entry["date"] >= since_d)
+                and (not until_d or entry["date"] and entry["date"] <= until_d)
+                and (not source_q or source_q in entry["source"].lower())
+            ]
 
     def matches_meta(n):
         if allowed_folders and not (n.store == "vault" and n.folder in allowed_folders):
             return False
         if wanted_tags and not ({t.lower() for t in n.tags()} & wanted_tags):
             return False
-        if since_d or until_d:
-            d = n.date()
-            if not d:
-                return False
-            if since_d and d < since_d:
-                return False
-            if until_d and d > until_d:
-                return False
-        if source_q and source_q not in n.source().lower():
+        if entry_scope and not matched_entries[n.key]:
             return False
         return True
 
-    lex_raw = _lexical(ns, (words, q_cjk, tri))
+    lexical_notes = ns
+    if entry_scope:
+        lexical_notes = [Note(n.store, n.path, "\n".join(entry["text"] for entry in matched_entries[n.key])) for n in ns]
+    lex_raw = _lexical(lexical_notes, (words, q_cjk, tri))
     lex = {}
     for k, v in lex_raw.items():
         n = by_key[k]
@@ -742,6 +919,7 @@ def recall(query, store="all", limit=6, min_score=3.5, hops=2, decay=0.6, expand
             "store": n.store,
             "folder": n.folder,
             "path": str(n.path),
+            "revision": hashlib.sha256(n.text.encode("utf-8")).hexdigest()[:16],
             "kind": "直接命中" if k in seeds else "图扩展",
             "via": chain(k) if k not in seeds else "",
             "score": round(fused[k], 5),
@@ -753,6 +931,12 @@ def recall(query, store="all", limit=6, min_score=3.5, hops=2, decay=0.6, expand
             "expired": n.expires() if n.expired(today) else "",
             "description": re.sub(r"\s+", " ", n.description)[:110],
         })
+        if entry_scope:
+            items[-1]["description"] = re.sub(r"\s+", " ", matched_entries[k][-1]["text"]).strip()[:110]
+            items[-1]["matches"] = [
+                {"date": entry["date"], "source": entry["source"], "excerpt": re.sub(r"\s+", " ", entry["text"]).strip()[:180]}
+                for entry in matched_entries[k][-3:]
+            ]
     out.update(items=items, seeds=len(seeds))
     return out
 
@@ -813,6 +997,8 @@ def format_recall(r, brief=False, show_trace=False, max_chars=0):
             lines.append("   到达: %s" % it["via"])
         if it["description"]:
             lines.append("   摘要: %s" % it["description"])
+        for entry in it.get("matches", []):
+            lines.append("   匹配记录: %s | %s — %s" % (entry["date"], entry["source"], entry["excerpt"]))
         if it.get("superseded"):
             lines.append("   ⚠ 已被 %s 替代(status: superseded,仅作历史参考)" % ", ".join("[[%s]]" % s for s in it["superseded"]))
         if it.get("expired"):
@@ -843,6 +1029,10 @@ def split_facts(text):
     return facts[:40]
 
 
+def _fact_key(fact):
+    return fact.strip().rstrip("。！？!?；;")
+
+
 def _cached_dedupe_index(ns):
     """复用同一 vault 快照的 4-gram 倒排索引,常驻会话连续写入无需全库重建。"""
     sig = _corpus_sig(ns)
@@ -854,10 +1044,11 @@ def _cached_dedupe_index(ns):
             continue  # 只对正式记忆去重;meta/ 和学习库不算
         for para in n.body.split("\n"):
             p = _norm(para)
-            if len(p) < 12:
+            if len(p) < 8:
                 continue
             idx = len(owners)
-            owners.append((n, para.strip().lstrip("-*•· ").strip()[:100]))
+            owners.append((n, para.strip().lstrip("-*•· ").strip()[:100],
+                           {_fact_key(fact) for fact in split_facts(para)}))
             for g in _grams(p):
                 s = inv.get(g)
                 if s is None:
@@ -872,24 +1063,27 @@ def _cached_dedupe_index(ns):
 
 
 def dedupe(facts, ns):
-    """逐句判断已知/新。字面级的重复检测:一句事实的 4-gram 有 85% 以上出现在
-    某段已有文字里,就算已知并记下出处;30%~84% 重合另作疑似口径冲突/更新候选。"""
+    """仅跳过相同句子;4-gram 重合只用于发现疑似冲突,保留否定、数字与标识符更正。"""
     inv, owners = _cached_dedupe_index(ns)
     judged = []
     for f in facts:
         gs = _grams(_norm(f))
         best, hit = 0.0, None
+        known = False
         if gs:
             cand = {}
             for g in gs:
                 for idx in inv.get(g, ()):
                     cand[idx] = cand.get(idx, 0) + 1
             for idx, c in cand.items():
+                if _fact_key(f) in owners[idx][2]:
+                    best, hit, known = 1.0, idx, True
+                    break
                 if c / len(gs) > best:
                     best, hit = c / len(gs), idx
-        item = {"fact": f, "state": "known" if best >= 0.85 else "new", "overlap": round(best, 2)}
+        item = {"fact": f, "state": "known" if known else "new", "overlap": round(best, 2)}
         if hit is not None:
-            owner_note, excerpt = owners[hit]
+            owner_note, excerpt, _ = owners[hit]
             item["in"] = owner_note.slug
             if best >= 0.30:
                 item["excerpt"] = excerpt
@@ -1020,8 +1214,9 @@ def _write(path, text):
     p_str = str(path)
     for k in [k for k in _NOTE_CACHE if k[1] == p_str]:
         _NOTE_CACHE.pop(k, None)
-    _GRAPH_CACHE.clear()
-    _DEDUPE_CACHE.clear()
+    if path.suffix == ".md":
+        _GRAPH_CACHE.clear()
+        _DEDUPE_CACHE.clear()
 
 
 def _set_fm_scalar(text, key, value):
@@ -1041,10 +1236,47 @@ def _set_fm_scalar(text, key, value):
     return "\n".join(lines)
 
 
+@contextlib.contextmanager
+def _write_lock(dry_run=False, lock_path=None):
+    if dry_run:
+        yield
+        return
+    lock_path = lock_path or root("vault") / ".memory-engine.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+b") as lock_file:
+        if os.name == "nt":
+            import msvcrt
+            if lock_file.tell() == 0:
+                lock_file.write(b"\0")
+                lock_file.flush()
+            lock_file.seek(0)
+            msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                lock_file.seek(0)
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+@_observe("remember")
 def remember(text, title, description, folder, source="memory-engine", heading=None,
              append_to=None, links=None, expires=None, anchor_time=False, dry_run=False):
+    """写入事务覆盖去重、读取、追加及索引重建;dry_run 不创建锁文件。"""
+    with _write_lock(dry_run):
+        return _remember(text, title, description, folder, source, heading,
+                         append_to, links, expires, anchor_time, dry_run)
+
+
+def _remember(text, title, description, folder, source="memory-engine", heading=None,
+             append_to=None, links=None, expires=None, anchor_time=False, dry_run=False):
     """写一条记忆。已知的事实跳过;新事实追加到它们所属的笔记,没有归属就新建。
-    返回回执:写到了哪、哪些被跳过及出处、疑似口径冲突候选(30%~84% 重合)与相对时间警告。
+    返回回执:写到了哪、哪些被跳过及出处、疑似口径冲突候选(≥30% 重合)与相对时间警告。
     anchor_time=True 时自动为未锚定日期的相对时间词补上绝对日期。dry_run=True 只给方案不落盘。"""
     if folder not in FOLDERS:
         raise ValueError("folder 需为以下之一: %s" % ", ".join(FOLDERS))
@@ -1063,7 +1295,7 @@ def remember(text, title, description, folder, source="memory-engine", heading=N
     conflicts = [
         {"fact": j["fact"], "with": j["in"], "overlap": j["overlap"], "excerpt": j.get("excerpt", "")}
         for j in judged
-        if j["state"] == "new" and j.get("in") and 0.30 <= j["overlap"] < 0.85
+        if j["state"] == "new" and j.get("in") and j["overlap"] >= 0.30
     ][:5]
     date = _today()
     warnings = []
@@ -1112,6 +1344,8 @@ def remember(text, title, description, folder, source="memory-engine", heading=N
     block = "\n".join("- " + f for f in new)
     if target is not None:
         content = target.text.rstrip("\n") + "\n\n**%s 追加**(来源:%s):\n%s\n" % (date, source, block)
+        content = _set_fm_scalar(content, "updated", date)
+        content = _set_fm_scalar(content, "description", _yaml_str(description))
         added = 0
         if links:
             content, added = _add_relations(content, links, date)
@@ -1173,7 +1407,14 @@ def distill(store="vault"):
     return {"total": len(sess), "consolidated": len(sess) - len(pending), "pending": pending}
 
 
+@_observe("link")
 def link(src, dst, etype, note="", store=None, dry_run=False):
+    """在同一写入事务内更新关系与替代状态。"""
+    with _write_lock(dry_run):
+        return _link(src, dst, etype, note, store, dry_run)
+
+
+def _link(src, dst, etype, note="", store=None, dry_run=False):
     """给 src 笔记加一条指向 dst 的带类型的边。同一对 (目标, 类型) 已存在则不重复加。"""
     ns = notes(store or "all")
     s, d = _find_unique(ns, src), _find_unique(ns, dst)
@@ -1348,6 +1589,7 @@ def _format_note_l0_l1(rp, text, store_name, level, ns=None, note=None):
     return "\n".join(out)
 
 
+@_observe("read")
 def read(path, start_line=1, end_line=200, store="vault", level="L2", max_chars=0):
     """分层读取笔记(借鉴 OpenViking L0/L1/L2 渐进加载):
     L0 = 元数据 + 一句话摘要; L1 = L0 + 带行号标题目录 + 要点预览 + 图邻域; L2 = 正文按行读取。"""

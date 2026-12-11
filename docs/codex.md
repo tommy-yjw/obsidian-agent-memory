@@ -50,6 +50,10 @@ python3 meta/memory_cli.py index
 
 ## 4. 验证与排查
 
+记忆操作的本地观测与 Obsidian 运行看板见 [看板接入](dashboard.md)。更新共享引擎后重连 MCP 进程，才能启用新增的事件记录；在 MCP 的环境变量中设 `MEMORY_CLIENT=Codex` 可标记来源。手动运行 `python3 meta/memory_cli.py dashboard` 刷新页面，保持按需召回策略。
+
+读取按 L0/L1/L2 分层统计，常驻摘要注入单列。调用方可向 MCP 的 recall/read 传 `session_id`、`request_id`，或在 CLI 使用 `--session-id` / `--request-id`。未提供会话 ID 的访问标为未归属；长期运行的 MCP 进程不能代替聊天会话。相同请求 ID 只用于日志去重，新调用或重试应换 ID；不要在 MCP 启动环境设置固定请求 ID。
+
 把下列路径替换为真实值后,可以先绕过宿主直接验证协议:
 
 ```bash

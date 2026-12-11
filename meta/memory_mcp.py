@@ -29,7 +29,7 @@ try:  # mcp 2.x:FastMCP 改名 MCPServer
 except ModuleNotFoundError:  # mcp 1.x
     from mcp.server.fastmcp import FastMCP as _Server
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+sys.path.insert(0, str(pathlib.Path(__file__).absolute().parent))
 import memory_engine as e  # noqa: E402
 
 mcp = _Server("memory-vault")
@@ -47,10 +47,12 @@ def memory_search(query: str, store: str = "all", limit: int = 10, max_chars: in
 
 @mcp.tool()
 def memory_read(path: str, start_line: int = 1, end_line: int = 200, store: str = "vault",
-                level: str = "L2", max_chars: int = 0) -> str:
+                level: str = "L2", max_chars: int = 0,
+                session_id: Optional[str] = None, request_id: Optional[str] = None) -> str:
     """分层读取一篇笔记。level: L0(一句话摘要)/L1(结构目录+要点+关联关系)/L2(按行读正文,默认 1-200 行,上限 400 行)。max_chars 可选字符预算(0=不限)。path 可为绝对路径、库内相对路径或 slug。"""
     try:
-        return e.read(path, start_line, end_line, store, level=level, max_chars=max_chars)
+        with e.observation_context(session_id=session_id, request_id=request_id):
+            return e.read(path, start_line, end_line, store, level=level, max_chars=max_chars)
     except ValueError as ex:
         return "error: %s" % ex
 
@@ -67,16 +69,18 @@ def memory_overview(target: str = "", store: str = "vault", max_chars: int = 120
 @mcp.tool()
 def memory_recall(query: str, store: str = "all", limit: int = 6, folder: str = "",
                   tag: str = "", since: str = "", until: str = "", source: str = "",
-                  include_expired: bool = False, trace: bool = False, max_chars: int = 12000) -> str:
+                  include_expired: bool = False, trace: bool = False, max_chars: int = 12000,
+                  session_id: Optional[str] = None, request_id: Optional[str] = None) -> str:
     """按问题召回相关记忆:词面匹配打分,再沿笔记间的链接扩散;支持 folder/tag/since/until/source 元数据过滤与软过期隐藏,trace=True 输出白盒检索轨迹,max_chars 默认 12000 防止上下文溢出。涉及用户偏好、项目历史、过往决定或踩坑经验且已有上下文不足时调用;自动摘要或本会话已读内容足够时不重复召回,普通问答和自包含任务无需调用。"""
     try:
-        return e.format_recall(
-            e.recall(query, store, limit, folder=folder or None, tag=tag or None,
-                     since=since or None, until=until or None, source=source or None,
-                     include_expired=include_expired),
-            show_trace=trace,
-            max_chars=max_chars,
-        )
+        with e.observation_context(session_id=session_id, request_id=request_id):
+            return e.format_recall(
+                e.recall(query, store, limit, folder=folder or None, tag=tag or None,
+                         since=since or None, until=until or None, source=source or None,
+                         include_expired=include_expired),
+                show_trace=trace,
+                max_chars=max_chars,
+            )
     except ValueError as ex:
         return "error: %s" % ex
 
@@ -85,7 +89,7 @@ def memory_recall(query: str, store: str = "all", limit: int = 6, folder: str = 
 def memory_remember(title: str, folder: str, description: str, text: str, source: str = "mcp",
                     append_to: str = "", links: Optional[List[str]] = None,
                     expires: str = "", anchor_time: bool = False, dry_run: bool = False) -> str:
-    """写一条记忆。自动去重、提示疑似口径冲突(30%~84%重合)并检测未锚定绝对日期的相对时间词(warnings);支持 expires=YYYY-MM-DD 软过期与 anchor_time=True 自动补日期锚点;写完重建索引。
+    """写一条记忆。仅相同句子去重,不同句子重合≥30%提示疑似冲突,保留细微更正;检测未锚定绝对日期的相对时间词(warnings);支持 expires=YYYY-MM-DD 软过期与 anchor_time=True 自动补日期锚点;追加会刷新摘要与更新时间,写完重建索引。
     title=英文短横线 slug;folder=Entities/Patterns/Mistakes/Decisions/Sessions 之一;description=一句话说明;
     text=记忆内容,一句一条;append_to=指定追加到哪篇笔记;links=带类型的边,写法 "目标slug:类型:说明";
     expires=可选有效期 YYYY-MM-DD;anchor_time=True 自动补绝对日期;dry_run=True 只给方案不落盘。返回回执。"""
