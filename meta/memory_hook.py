@@ -16,10 +16,10 @@ import shlex
 import sys
 import time
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+sys.path.insert(0, str(pathlib.Path(__file__).absolute().parent))
 import memory_engine as e  # noqa: E402
 
-CLI = str(pathlib.Path(__file__).resolve().parent / "memory_cli.py")
+CLI = str(pathlib.Path(__file__).absolute().parent / "memory_cli.py")
 RUNTIME_SLUGS = [  # 常驻偏好回退清单:meta/resident-memory.md 缺失/为空时生效。只收通用的协作约定
     "user-style",
     "brainstorming-retired-grilling",
@@ -81,32 +81,35 @@ def _session_state_path():
     return pathlib.Path(HINT_LOG).with_name("session_seen.json")
 
 
-def _filter_session_seen(session_id, items):
-    """同一会话内已注入过的 slug 不再重复塞进上下文,省 token。无 session_id 时不做过滤。"""
-    if not session_id or not items:
+def _filter_session_seen(session_id, items, reset=False):
+    """按库、路径和内容版本去重;会话恢复或压缩后允许重新注入。"""
+    if not session_id or (not items and not reset):
         return items
     state_p = _session_state_path()
-    state = {}
-    try:
-        if state_p.is_file():
-            raw = json.loads(state_p.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                state = raw
-    except Exception:
+    with e._write_lock(lock_path=state_p.with_suffix(".lock")):
         state = {}
-    seen = set(state.get(session_id, []))
-    fresh = [i for i in items if i["slug"] not in seen]
-    if fresh:
-        seen.update(i["slug"] for i in fresh)
-        state[session_id] = sorted(seen)
+        try:
+            if state_p.is_file():
+                raw = json.loads(state_p.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    state = raw
+        except (OSError, ValueError):
+            pass
+        seen = state.get(session_id, {})
+        if reset or not isinstance(seen, dict):
+            seen = {}
+        fresh = []
+        for item in items:
+            identity = "%s:%s" % (item.get("store", "vault"), item.get("path", item["slug"]))
+            revision = item.get("revision", "")
+            if identity not in seen or seen[identity] != revision:
+                fresh.append(item)
+                seen[identity] = revision
+        state[session_id] = seen
         if len(state) > MAX_SESSIONS:
             for old_k in list(state)[:-MAX_SESSIONS]:
                 state.pop(old_k, None)
-        try:
-            state_p.parent.mkdir(parents=True, exist_ok=True)
-            state_p.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
-        except OSError:
-            pass
+        e._write(state_p, json.dumps(state, ensure_ascii=False))
     return fresh
 
 
@@ -123,7 +126,7 @@ def _cli_command():
         shlex.quote(str(e.root("vault"))), shlex.quote(str(e.root("study"))), shlex.quote(CLI))
 
 
-def prime():
+def prime(session_id=None):
     if not e.root("vault").is_dir():
         return  # 记忆库所在卷没挂载:静默
     lines = e.index("vault").split("\n")
@@ -140,6 +143,16 @@ def prime():
     if runtime:
         msg += ["常驻偏好(每轮生效,详见各条笔记):"] + runtime
     _emit("SessionStart", "\n".join(msg))
+    # Resolve only the emitted resident slugs; avoid scanning or reading the corpus.
+    items = []
+    for line in runtime:
+        slug = e.WIKILINK.search(line).group(1)
+        for folder in e.FOLDERS:
+            path = e.root("vault") / folder / (slug + ".md")
+            if path.is_file():
+                items.append({"path": str(path), "store": "vault"})
+    with e.observation_context(session_id=session_id):
+        e.record_injection(items)
 
 
 def remind():
@@ -152,7 +165,8 @@ def remind():
         return
     session_id = data.get("session_id") or data.get("conversationId") or ""
     is_long = len(prompt) > LONG_PROMPT_CHARS
-    r = e.recall(prompt, "all", limit=10)
+    with e.observation_context(session_id=session_id):
+        r = e.recall(prompt, "all", limit=10)
     # 只带直接命中的前几篇。超长粘贴/定时任务收紧上限并跳过图扩展与写回提醒,避免无效 token 消耗。
     direct = [i for i in r["items"] if i["kind"] == "直接命中"][: (2 if is_long else MAX_HITS)]
     typed = [] if is_long else [i for i in r["items"] if i["kind"] == "图扩展" and any("—%s→" % t in i["via"] for t in TYPED)][:2]
@@ -173,13 +187,21 @@ def remind():
          typed=[i["slug"] for i in injected if i["kind"] != "直接命中"],
          nudge=nudge)
     _emit("UserPromptSubmit", "\n".join(parts))
+    with e.observation_context(session_id=session_id):
+        e.record_injection(injected, kind="related")
 
 
 def main():
     try:
         cmd = sys.argv[1] if len(sys.argv) > 1 else ""
         if cmd == "prime":
-            prime()
+            try:
+                data = {} if sys.stdin.isatty() else json.load(sys.stdin)
+            except (OSError, ValueError):
+                data = {}
+            if isinstance(data, dict):
+                _filter_session_seen(data.get("session_id") or data.get("conversationId"), [], reset=True)
+            prime(session_id=(data.get("session_id") or data.get("conversationId")) if isinstance(data, dict) else None)
         elif cmd == "remind":
             remind()
     except Exception:

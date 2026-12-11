@@ -65,7 +65,7 @@ Agent 跨会话失忆;市面方案大致分四种模式(逐项对比见 [DESIGN.
 |---|---|---|
 | `recall "问题"` | 词面匹配(罕见度加权)打分,沿带类型的边扩散两跳,RRF 融合;每篇带依据、命中词、到达路径;支持 `--folder / --tag / --since / --until / --source` 过滤、`--include-expired`、`--max-chars` 输出预算与 `--trace` 白盒检索轨迹;失效/过期笔记降权或默认隐藏 | 代码算分,agent 决定用不用 |
 | `overview [目录或slug]` | 确定性按需生成 L1 目录语义容器概览(各目录篇数/失效数/高频标签/枢纽节点/最近更新)或单篇 L1 结构目录;配合 `read --level L0\|L1\|L2` 与 `--max-chars` 实现渐进加载与预算控制,零 LLM 成本且永不漂移 | 代码汇总结构,agent 按需下钻 L2 |
-| `remember --title --folder --desc --text` | 逐句 4-gram 去重(≥85% 已知跳过,30%–84% 提示疑似口径冲突);支持 `--expires YYYY-MM-DD` 软过期、相对时间词守门提醒与 `--anchor-time` 自动补绝对日期;新事实追加到所属笔记或新建;补 frontmatter;重建索引;回执附"近邻提醒" | LLM 写内容,代码去重落盘 |
+| `remember --title --folder --desc --text` | 仅相同句子跳过;4-gram 重合 ≥30% 的不同句子提示疑似冲突,保留否定词、数字、版本与命令参数更正;支持 `--expires YYYY-MM-DD` 软过期、相对时间词提醒与 `--anchor-time`;新事实追加或新建,刷新摘要与更新时间并重建索引;回执附"近邻提醒" | LLM 写内容,代码去重落盘 |
 | `link A B <类型> "为什么"` | 记带类型的边(entity / causal / temporal / semantic / supersedes);supersedes 联动旧笔记失效标注 | LLM 判断关系,代码写入 |
 | `distill` | 列出待提炼的 Sessions 原始证据 | 代码检测,LLM 或人提炼 |
 | `doctor` | 确定性健康巡检:扫描断链 `[[wikilink]]`、已过期笔记、已失效笔记、缺必填 frontmatter、孤岛笔记与待提炼数 | 代码巡检,人或 agent 清理 |
@@ -88,7 +88,7 @@ $ python3 meta/memory_cli.py remember --title prefer-rg-for-search --folder Patt
 | **Remind（可选）** | `UserPromptSubmit` | 旧版 `remind` 可注入最多 4 条直接命中 + 2 条带类型关联摘要;默认不注册,改由 agent 按需调用 MCP |
 | **Nudge（可选）** | 合并进旧版 Remind | 可附偏好 / 约定 / 决定类陈述的写回提醒;默认由 agent 判断是否写回 |
 
-任何异常静默放行。可选的旧版 `remind` 保留会话内去重、超长输入收紧注入及本地日志功能;这些能力不要求默认逐轮运行。
+任何异常静默放行。可选的旧版 `remind` 保留会话内内容版本去重、更新后重新注入、超长输入收紧注入及本地日志功能;这些能力不要求默认逐轮运行。
 
 ### 按需加载与 token 开销
 
@@ -114,11 +114,11 @@ $ python3 meta/memory_cli.py remember --title prefer-rg-for-search --folder Patt
 | [Letta](https://github.com/letta-ai/letta) | 核心记忆块(常驻集合数据化)、后台整理 | 常驻清单 = 一篇 Markdown;后台整理 = 定时回顾任务 |
 | [A-MEM](https://arxiv.org/abs/2502.12102) | 新记忆触发邻居重组 | remember 回执附近邻提醒;建不建边仍由 LLM 或人决定 |
 | [OpenViking](https://github.com/volcengine/OpenViking) | L0/L1/L2 渐进上下文加载、目录语义容器、路径限定检索与可观测检索轨迹 | 不用常驻服务和异步 LLM 边车队列(避开去重碎片与滞后);用纯确定性 `read --level L0\|L1\|L2`、`overview` 与 `recall --folder/--trace` 实时计算、零漂移 |
-| [Mem0](https://github.com/mem0ai/mem0) | `expiration_date` 软过期、写时冲突裁决(`ADD/UPDATE/NOOP`)与元数据/时间窗过滤 | 不用向量+图数据库和后台全量 LLM 抽取(避开垃圾碎片);落为 `expires` frontmatter 软隐藏、`remember` 中度重合冲突候选提示与 `recall --tag/--since/--until/--source` |
+| [Mem0](https://github.com/mem0ai/mem0) | `expiration_date` 软过期、写时冲突裁决(`ADD/UPDATE/NOOP`)与元数据/时间窗过滤 | 不用向量+图数据库和后台全量 LLM 抽取(避开垃圾碎片);落为 `expires` frontmatter 软隐藏、`remember` 不同句子重合≥30%的冲突候选提示与 `recall --tag/--since/--until/--source` |
 
 ## 快速开始
 
-零配置:clone 下来就能用(库根 = 仓库自身,内置虚构样例)。
+零配置:clone 下来就能用(库根 = 仓库自身,内置虚构样例)。将五个 Python 入口文件软链到另一库的 `meta/` 时,默认根目录保留为软链所在库;显式环境变量仍优先。
 
 ```bash
 git clone https://github.com/<you>/obsidian-agent-memory.git
@@ -130,7 +130,23 @@ python3 meta/memory_cli.py remember --title my-first-memory --folder Patterns \
     --desc "第一条记忆" --text "这是一条足够长的测试记忆内容。"
 python3 meta/rebuild_index.py            # 重建 Index.md
 python3 meta/tests/test_memory_engine.py # 回归测试
+python3 meta/evaluate_recall.py
+python3 meta/memory_cli.py dashboard       # 生成 Obsidian 运行观测看板
 ```
+
+### Obsidian 运行观测看板
+
+统计区分召回请求、单篇被返回、L0/L1/L2 引擎读取和摘要注入。CLI/MCP 可传会话与请求 ID：单篇会话使用去重，同一请求的重复日志只计一次；缺少会话 ID 的访问单列未归属，旧日志缺失的层级保持未知。未找到文件不计为成功读取，实际采用情况仍未知。
+
+`python3 meta/memory_cli.py dashboard` 生成 `记忆交互看板.md` 和自包含的 `meta/memory-dashboard.html`。看板汇总记忆分类、召回/空召回、读取、写入、单篇使用次数、Git 提交与未提交状态、操作耗时和健康检查；`.memory-runtime/` 保存本地事件与快照，已加入 Git 忽略规则。
+
+事件从观测启用后开始累计，Git 历史可回填；“被召回”表示引擎返回了笔记，不等于模型实际采用。连续对话仍按信息缺口按需召回，刷新看板不会产生新的召回事件。
+
+macOS 可执行 `python3 meta/memory_cli.py dashboard --install-auto-refresh` 注册每日 08:00（系统本地时间）刷新：运行一次后退出，平时没有常驻进程或轮询；全程不调用模型。`--remove-auto-refresh` 停止并移除计划。事件仍即时累计，看板每天展示一次最新结果；相同内容不重写，纯看板 Git 备份不会形成刷新循环。事件只保留时间、操作、耗时、客户端短标签与笔记相对路径等统计，不存问题、正文、异常文本。可设 `MEMORY_CLIENT=Codex` 区分来源，`MEMORY_EVENTS_DISABLED=1` 关闭记录。已经运行的 MCP 进程需要重连才能加载新增的记录逻辑。直接在 Obsidian/shell 编辑不会计为引擎写入；提交后的变动可由 Git 回填。详见 [看板接入与统计口径](docs/dashboard.md)。
+
+已有 vault 使用软链时，另加 `meta/memory_dashboard.py` 软链，并在该 vault 的 `.gitignore` 中加入 `.memory-runtime/`。
+
+在 Obsidian 官方社区市场启用 **Embed HTML** 后，可直接在笔记中使用活动热力图、搜索、分类筛选与排序；无需服务器或 CDN，HTML 更新后插件会重新加载。详见 [HTML 看板接入](docs/dashboard.md)。
 
 **接入你自己的库**:用 Obsidian 打开本目录(或把 `meta/` 拷进现有 vault);让引擎指向它:
 
@@ -166,12 +182,20 @@ export MEMORY_VAULT_ROOT=/path/to/your/vault
 
 ## 性能与测试
 
-- **纯 Python 性能**(无外部依赖、不落盘缓存):引擎内置按文件 `(mtime_ns, ctime_ns, size, ino)` 失效的进程内内存缓存(覆盖 `Note`、图谱与去重 4-gram 倒排)和 `_lexical` 子串预过滤。在约 150 篇 / 1 MB 的真实个人库上实测,常驻 MCP 会话单次 `recall` 约 **3–6 ms**、`overview` 约 **1.4 ms**、`read --level L1` 约 **0.9 ms**、`dedupe` 约 **0.7 ms**(短命 CLI 端到端约 40–70 ms)。
-- **68 项回归测试**:固定样例覆盖多词召回、英文单复数、五类关系、Codex 钩子协议,以及 L0/L1/L2 分层读取、目录概览、目录/元数据过滤、白盒检索轨迹、软过期、冲突候选提示、相对时间守门/自动锚定、`max_chars` 输出预算、跨目录防串台、原子写、`doctor` 健康巡检、同会话钩子去重与进程内 stat 缓存失效;写操作打在临时样例或副本上,不碰真库。依赖真实语料的效果校准在开源检出里**自动跳过**(样例库中 45 项通过、23 项跳过)。
+- **纯 Python 性能**:无外部依赖,派生内容使用进程内 stat 缓存。2026-12-06 在约 150 篇真实记忆上用六种查询交替执行 60 次,预热后 `recall` 中位数 **5.55 ms**,P95 **9.13 ms**。结果受语料、查询和运行环境影响。
+- **77 项回归测试**:覆盖原有检索、图关系、渐进读取与治理行为,新增事实更正、数字与参数区别、六进程 24 条并发追加、追加段日期/来源隔离、中文正文和换说法召回、笔记更新与压缩后重新注入、效果评测指标与软链入口的库路径及索引隔离。写操作只在临时库运行;依赖个人语料的 23 项在公开样例库中自动跳过。
+- **效果评测**:`python3 meta/evaluate_recall.py` 在独立临时样例库运行 16 个固定问题,报告 Recall@k、MRR@k、无关问题误触率及禁止结果命中数。`--cases <JSON路径>` 可换评测集;包含 `notes` 时临时建库,不含时只读环境变量指定的现有库。每个 case 包含 `query`、`expected` slug 列表,可附 `filters`、`store` 和 `forbidden` slug 列表。当前样例 Recall@3 与 MRR@3 均为 1,误触率为 0;这是小样例回归结果,不代表通用语义理解能力。
+
+### 写入与更新语义
+
+- `remember` 与 `link` 通过主库根目录的 `.memory-engine.lock` 串行化整个读改写过程,锁由操作系统在进程退出时释放;不要在运行中删除锁文件。已有库也应把它加入 `.gitignore`。保护范围是同一主库、遵守这把锁的本机引擎进程,不覆盖 Obsidian 手工编辑或跨机器文件同步。
+- 追加后保留原 `created` 与 `source`,刷新 `updated` 和 `description`。日期与来源过滤按原始段及 `**日期 追加**(来源:…):` 分段共同匹配,词面评分只读取符合条件的段,回执带对应记录片段;旧格式追加记录也直接兼容。
+- 中文正文中的罕见长短语可以独立成为召回依据;搜索/查找/检索做有限归一,支持短语顺序变化,同时保留闲聊静默回归。
+- 同会话注入按库、路径及内容版本去重;笔记变化会重新注入,`SessionStart` 会清除该会话的旧注入状态,覆盖恢复和压缩后的启动。
 
 ## 已知边界(何时该换更强的方案)
 
-- 去重是字面级(4-gram):同一件事换个说法检不出来——那需要语义向量
+- 去重仅跳过相同句子;换一种说法可能重复入库,相似度只提供冲突候选,最终口径仍由 agent 判断
 - 召回是词面 + 图:信息只在正文深处且用词与提问完全不同时会漏
 - 单人库:没有多用户隔离、ACL、团队配装(那是 [TAM](https://github.com/TencentCloud/TencentDB-Agent-Memory) 的战场)
 

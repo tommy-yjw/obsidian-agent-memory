@@ -2,7 +2,7 @@
 """记忆引擎回归测试:python3 meta/tests/test_memory_engine.py
 
 核心回归使用固定样例;真实语料测试另作效果检查;写操作打在临时副本上,不碰真库。
-全程不起子进程:复制副本用 shutil,测命令行直接在进程内调 main()。
+复制副本用 shutil,测命令行直接在进程内调 main();并发写入用独立进程验证。
 
 依赖真实个人语料的断言(召回校准、真实笔记命中)仅在语料存在时运行;
 开源仓库里只有虚构样例,这些测试自动跳过,引擎行为测试照常运行。
@@ -10,10 +10,12 @@
 import contextlib
 import io
 import json
+import multiprocessing
 import os
 import pathlib
 import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -24,11 +26,19 @@ sys.path.insert(0, str(META))
 import memory_cli  # noqa: E402
 import memory_engine as e  # noqa: E402
 import memory_hook  # noqa: E402
+import evaluate_recall
 
 # 依赖真实个人语料的断言(召回校准、真实笔记命中)仅在语料存在时运行;
 # 开源仓库里只有虚构样例,这些测试自动跳过,引擎行为测试照常运行。
 REAL_CORPUS = (e.root("vault") / "Entities" / "user-style.md").exists()
 needs_real_corpus = unittest.skipUnless(REAL_CORPUS, "依赖真实个人记忆库语料")
+
+
+def setUpModule():
+    # Calibration can read the real vault; test traffic must not count as real usage.
+    patcher = mock.patch.dict(os.environ, {"MEMORY_EVENTS_DISABLED": "1"})
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
 
 HITS = [  # (提问, 应被直接命中的 slug)——多数取自真实对话
     ("那和tencentdb agent memory是不是差不多的项目", "TencentDB-Agent-Memory-分层记忆引擎-学习笔记"),
@@ -58,7 +68,48 @@ def run_cli(argv):
     return code, out.getvalue()
 
 
+def append_from_process(vault, start, result, worker):
+    os.environ["MEMORY_VAULT_ROOT"] = vault
+    try:
+        if not start.wait(10):
+            raise TimeoutError("writers did not start")
+        for number in range(4):
+            receipt = e.remember("Worker%dentry%d 独立写入的约定必须完整保留。" % (worker, number),
+                                 "concurrent-note", "并发写入约定", "Patterns")
+            if receipt["action"] != "appended":
+                raise AssertionError(receipt["action"])
+        result.put(None)
+    except Exception as error:
+        result.put(repr(error))
+
+
 class RootTests(unittest.TestCase):
+    def test_symlinked_cli_keeps_the_calling_vault_and_its_index(self):
+        with tempfile.TemporaryDirectory(prefix="linked-memory-") as temporary:
+            vault = pathlib.Path(temporary)
+            meta = vault / "meta"
+            meta.mkdir()
+            for name in ("memory_cli.py", "memory_engine.py", "memory_hook.py", "memory_mcp.py", "rebuild_index.py"):
+                (meta / name).symlink_to(META / name)
+            (vault / "Patterns").mkdir()
+            (vault / "Index.md").write_text("# Linked vault\n\n## Patterns\n", encoding="utf-8")
+            (vault / "Patterns" / "linked-rule.md").write_text(
+                "---\ntitle: linked-rule\ndescription: Symlinkprobe local policy\n---\n\nSymlinkprobe belongs to this local vault.\n",
+                encoding="utf-8")
+            environment = {key: value for key, value in os.environ.items()
+                           if key not in {"MEMORY_VAULT_ROOT", "MEMORY_STUDY_ROOT"}}
+            command = [sys.executable, str(meta / "memory_cli.py")]
+            result = subprocess.run(command + ["recall", "Symlinkprobe", "--store", "vault", "--json"],
+                                    env=environment, capture_output=True, text=True, check=True)
+            self.assertEqual(slugs(json.loads(result.stdout)), ["linked-rule"])
+            result = subprocess.run(command + ["remember", "--title", "linked-write", "--folder", "Patterns",
+                                               "--desc", "Linked write policy", "--text", "Linked writes must stay in their own vault.", "--json"],
+                                    env=environment, capture_output=True, text=True, check=True)
+            receipt = json.loads(result.stdout)
+            self.assertEqual(pathlib.Path(receipt["path"]), vault / "Patterns" / "linked-write.md")
+            self.assertTrue(receipt["index_rebuilt"])
+            self.assertIn("[[linked-write]]", (vault / "Index.md").read_text(encoding="utf-8"))
+
     def test_defaults_use_the_checkout(self):
         with mock.patch.dict(os.environ, {}, clear=True):
             self.assertEqual(e.root("vault"), META.parent)
@@ -295,7 +346,8 @@ class RememberTests(_CopyMixin, unittest.TestCase):
         before = (pathlib.Path(self.tmp) / "Patterns" / "zcode-stop-hook-budget.md").read_text(encoding="utf-8")
         r = e.remember(STOP_NOTE["text"] + "追加一句全新的内容,长度足够通过校验。", **{k: v for k, v in STOP_NOTE.items() if k != "text"})
         self.assertEqual(r["action"], "appended", "同名笔记已存在时应追加而不是覆盖")
-        self.assertTrue((pathlib.Path(self.tmp) / "Patterns" / "zcode-stop-hook-budget.md").read_text(encoding="utf-8").startswith(before.rstrip("\n")))
+        after = (pathlib.Path(self.tmp) / "Patterns" / "zcode-stop-hook-budget.md").read_text(encoding="utf-8")
+        self.assertTrue(e.split_frontmatter(after)[1].startswith(e.split_frontmatter(before)[1].rstrip("\n")))
 
     def test_receipt_lists_nearby_notes_for_linking(self):
         # A-MEM 式近邻提醒:新记忆与既有笔记同主题时,回执应把它们列出来(排除自己)
@@ -722,7 +774,7 @@ class ExpirationTests(_FixtureMixin, unittest.TestCase):
 
 
 class ConflictHintTests(_FixtureMixin, unittest.TestCase):
-    """Mem0 ADD/UPDATE/NOOP 裁决的零 LLM 版:中度重合(30%~84%)在 remember 回执提示疑似口径冲突。"""
+    """Mem0 ADD/UPDATE/NOOP 裁决的零 LLM 版:不同句子重合≥30%时提示疑似口径冲突。"""
 
     def setUp(self):
         super().setUp()
@@ -938,6 +990,144 @@ class OutputBudgetTests(_FixtureMixin, unittest.TestCase):
         self.assertEqual(code3, 0, out3)
         self.assertLessEqual(len(out3.strip()), 220)
         self.assertIn("已按 max_chars=220 预算截断", out3)
+
+
+class UpdateSafetyTests(_FixtureMixin, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        e.root("vault").mkdir(parents=True, exist_ok=True)
+        (e.root("vault") / "Index.md").write_text("# Index\n\n## Patterns\n", encoding="utf-8")
+
+    def test_small_corrections_are_written_and_reported_as_conflicts(self):
+        original = "用户要求所有项目的代码提交统一使用个人账号，并使用指定的提交邮箱，提交之前必须先运行全部测试并确认通过，构建版本固定为 17。"
+        e.remember(original, "commit-policy", "代码提交约定", "Patterns")
+        for corrected in (original.replace("必须", "不必"), original.replace("17", "21")):
+            with self.subTest(corrected=corrected):
+                receipt = e.remember(corrected, "commit-policy", "代码提交约定", "Patterns")
+                self.assertEqual(receipt["action"], "appended")
+                self.assertIn(corrected, receipt["written"])
+                self.assertTrue(receipt["possible_conflicts"])
+                self.assertIn(corrected, e.read("commit-policy"))
+                self.assertEqual(e.remember(corrected, "commit-policy", "代码提交约定", "Patterns")["action"], "skipped")
+
+    def test_numeric_punctuation_and_command_flags_are_not_normalized_away(self):
+        original = "所有服务的启动配置必须保留 --dry-run 参数，内存限制固定为 1.5 GB，完成检查后再进入下一阶段。"
+        e.remember(original, "startup-policy", "服务启动约定", "Patterns")
+        for corrected in (original.replace("1.5", "15"), original.replace("--dry-run", "--dryrun")):
+            with self.subTest(corrected=corrected):
+                receipt = e.remember(corrected, "startup-policy", "服务启动约定", "Patterns")
+                self.assertEqual(receipt["action"], "appended")
+                self.assertIn(corrected, e.read("startup-policy"))
+
+    def test_concurrent_processes_preserve_every_append(self):
+        e.remember("起始约定保存在同一篇笔记，等待各智能体补充。", "concurrent-note", "并发写入约定", "Patterns")
+        context = multiprocessing.get_context("spawn")
+        start = context.Event()
+        result = context.Queue()
+        processes = [context.Process(target=append_from_process,
+                                     args=(str(e.root("vault")), start, result, worker)) for worker in range(6)]
+        try:
+            for process in processes:
+                process.start()
+            start.set()
+            for process in processes:
+                process.join(20)
+                self.assertEqual(process.exitcode, 0)
+            for process in processes:
+                self.assertIsNone(result.get(timeout=2))
+            content = e.read("concurrent-note")
+            for worker in range(6):
+                for number in range(4):
+                    self.assertIn("Worker%dentry%d" % (worker, number), content)
+        finally:
+            for process in processes:
+                if process.is_alive():
+                    process.terminate()
+                process.join()
+            result.close()
+            result.join_thread()
+
+    def test_appended_facts_keep_their_own_date_source_and_search_scope(self):
+        with mock.patch.object(e, "_today", return_value="2026-01-01"):
+            e.remember("Aurorabase 最初只提供单实例部署方式。", "project-history", "初始部署约定", "Entities", source="OtherAgent")
+        with mock.patch.object(e, "_today", return_value="2026-12-06"):
+            e.remember("Zephyrlatest 已经部署到全新的隔离执行环境。", "project-history", "最新隔离部署约定", "Entities", source="Codex")
+        self.assertEqual(slugs(e.recall("Zephyrlatest", "vault", since="2026-12-01", source="Codex")), ["project-history"])
+        self.assertEqual(slugs(e.recall("Aurorabase", "vault", until="2026-02-01", source="OtherAgent")), ["project-history"])
+        self.assertEqual(slugs(e.recall("Zephyrlatest", "vault", until="2026-02-01")), [])
+        self.assertEqual(slugs(e.recall("Aurorabase", "vault", source="Codex")), [])
+        self.assertEqual(slugs(e.recall("Zephyrlatest", "vault", since="2026-12-01", source="OtherAgent")), [])
+        content = e.read("project-history")
+        self.assertIn("updated: 2026-12-06", content)
+        self.assertIn('description: "最新隔离部署约定"', content)
+        self.assertIn('source: "OtherAgent"', content)
+        self.assertIn("created: 2026-01-01", content)
+        historical = e.recall("Aurorabase", "vault", until="2026-02-01", source="OtherAgent")
+        self.assertNotIn("最新隔离部署约定", e.format_recall(historical))
+
+    def test_chinese_body_and_file_search_paraphrases_are_recalled(self):
+        self.add_note("project-state", "项目基础配置", "本轮部署已经切换到全新的隔离执行环境。")
+        self.add_note("search-rule", "文件检索一律优先用 rg", "文件检索一律优先用 rg(ripgrep)。", folder="Patterns")
+        for number in range(30):
+            self.add_note("background-%02d" % number, "普通背景资料", "这里只记录无关的环境信息。")
+        self.assertEqual(slugs(e.recall("本轮部署已经切换到全新的隔离执行环境", "vault"))[0], "project-state")
+        self.assertEqual(slugs(e.recall("搜索文件应该用什么", "vault"))[0], "search-rule")
+        self.assertEqual(slugs(e.recall("查找文件用什么", "vault"))[0], "search-rule")
+
+
+class HookFreshnessTests(_FixtureMixin, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.add_note("nebula-ops", "Nebulakit 原始部署约定", "Nebulakit 起初使用单实例部署。", folder="Patterns")
+        (e.root("vault") / "Index.md").write_text("# Index\n\n## Patterns\n", encoding="utf-8")
+
+    def run_hook(self, command, payload):
+        output = io.StringIO()
+        with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), \
+                mock.patch.object(sys, "argv", ["memory_hook.py", command]), \
+                mock.patch.object(memory_hook, "HINT_LOG", str(self.fixture / "hints.log")), \
+                contextlib.redirect_stdout(output):
+            memory_hook.main()
+        return output.getvalue()
+
+    def test_updated_note_is_reinjected_and_compaction_resets_seen_state(self):
+        payload = {"session_id": "freshness", "prompt": "Nebulakit 怎么部署"}
+        self.assertIn("[[nebula-ops]]", self.run_hook("remind", payload))
+        self.assertEqual(self.run_hook("remind", payload), "")
+        e.remember("Nebulakit 后续采用容器编排集群独立部署。", "nebula-ops", "Nebulakit 改用集群部署", "Patterns")
+        refreshed = self.run_hook("remind", payload)
+        self.assertIn("[[nebula-ops]]", refreshed)
+        self.assertIn("改用集群部署", refreshed)
+        self.assertEqual(self.run_hook("remind", payload), "")
+        self.run_hook("prime", {"session_id": "freshness", "source": "compact"})
+        self.assertIn("[[nebula-ops]]", self.run_hook("remind", payload))
+
+
+class RecallEvaluationTests(_FixtureMixin, unittest.TestCase):
+    def test_fixed_dataset_retains_relevant_hits_ranking_and_silence(self):
+        dataset = json.loads((META / "tests" / "recall_cases.json").read_text(encoding="utf-8"))
+        with evaluate_recall.corpus(dataset["notes"]):
+            report = evaluate_recall.evaluate(dataset["cases"])
+        self.assertEqual(report["passed"], 16)
+        self.assertEqual(report["recall_at_k"], 1)
+        self.assertEqual(report["mrr_at_k"], 1)
+        self.assertEqual(report["negative_false_positive_rate"], 0)
+        self.assertEqual(report["forbidden_hit_cases"], 0)
+
+    def test_report_counts_missing_relevant_stale_and_unwanted_results(self):
+        self.add_note("orion-current", "Orion 网关当前限流配置", "Orion 网关限流配置使用令牌桶。")
+        report = evaluate_recall.evaluate([
+            {"query": "Orion 网关", "expected": ["orion-current"]},
+            {"query": "Orion 网关", "expected": ["missing-note"], "forbidden": ["orion-current"]},
+            {"query": "Orion 网关", "expected": []},
+            {"query": "Orion 网关", "expected": ["orion-current"], "forbidden": ["orion-current"]},
+        ], limit=3)
+        self.assertAlmostEqual(report["recall_at_k"], 2 / 3)
+        self.assertAlmostEqual(report["mrr_at_k"], 2 / 3)
+        self.assertEqual(report["negative_false_positive_rate"], 1.0)
+        self.assertEqual(report["forbidden_hit_cases"], 2)
+        self.assertEqual(report["passed"], 1)
+        self.assertEqual(report["total"], 4)
 
 
 if __name__ == "__main__":

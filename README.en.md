@@ -65,7 +65,7 @@ This project takes a different position:
 |---|---|---|
 | `recall "question"` | Scores by lexical match (rarity-weighted), expands two hops along typed edges, then fuses the results with RRF. Every hit carries its evidence, matched terms and arrival path; supports `--folder / --tag / --since / --until / --source` filters, `--include-expired`, `--max-chars` output budgeting, and `--trace` white-box retrieval trajectory; invalidated/expired notes are downweighted or hidden by default. | Code scores, the agent decides what to use |
 | `overview [folder\|slug]` | Deterministically builds an L1 directory semantic-container overview (counts, invalidated count, top tags, hub nodes, recent notes) or a single-note L1 structural outline; paired with `read --level L0\|L1\|L2` and `--max-chars` for progressive loading with zero LLM cost and zero sidecar drift. | Code summarizes structure, agent drills into L2 on demand |
-| `remember --title --folder --desc --text` | Sentence-level 4-gram dedup (≥85% skipped as known, 30%–84% surfaced as `possible_conflicts`); supports `--expires YYYY-MM-DD` soft expiration, relative-time guard warnings and `--anchor-time` auto-anchoring; appends or creates notes, backfills frontmatter, rebuilds index and returns neighbour hints. | The LLM writes the content, code dedups and persists it |
+| `remember --title --folder --desc --text` | Skips identical sentences only; different sentences with ≥30% 4-gram overlap are conflict candidates, preserving changes to negation, numbers, versions and command flags. Supports expiration and relative-time guards; appends or creates notes, refreshes description/update date, rebuilds the index and returns neighbour hints. | The LLM writes the content, code dedups and persists it |
 | `link A B <type> "why"` | Records a typed edge (entity / causal / temporal / semantic / supersedes); `supersedes` propagates an invalidation marker onto the older note. | The LLM judges the relation, code writes it |
 | `distill` | Lists the Sessions that are still raw evidence awaiting distillation. | Code detects, the LLM or a human distils |
 | `doctor` | Deterministic vault health check: scans broken `[[wikilink]]`s, expired/superseded notes, missing frontmatter, orphan notes and pending distill count. | Code checks, human or agent cleans up |
@@ -89,7 +89,7 @@ index: rebuilt
 | **Remind (optional)** | `UserPromptSubmit` | Legacy `remind` can inject up to four direct matches plus two typed-relation summaries; it is not registered by default |
 | **Nudge (optional)** | Merged into legacy Remind | Can add write-back reminders for explicit preferences, conventions or decisions; by default the agent decides when to persist them |
 
-Any exception is silently swallowed. The optional legacy `remind` command still deduplicates injected notes within a session, suppresses nudges for long pasted/scheduled prompts (>600 chars), and logs locally; these behaviors do not require a per-prompt hook to be registered.
+Any exception is silently swallowed. The optional legacy `remind` command still deduplicates injected note revisions within a session, reinjects updated notes, suppresses nudges for long pasted/scheduled prompts (>600 chars), and logs locally; these behaviors do not require a per-prompt hook to be registered.
 
 ### On-demand loading and token cost
 
@@ -115,11 +115,21 @@ Startup guidance prefers MCP and includes one complete CLI fallback command; use
 | [Letta](https://github.com/letta-ai/letta) | Core memory blocks (a data-driven resident set), background curation | The resident list is one Markdown file; background curation becomes a scheduled review task |
 | [A-MEM](https://arxiv.org/abs/2502.12102) | New memories trigger neighbourhood reorganization | `remember` receipts carry neighbour hints; whether to actually create an edge is still up to the LLM or you |
 | [OpenViking](https://github.com/volcengine/OpenViking) | L0/L1/L2 progressive context loading, directory semantic containers, path-scoped retrieval and observable retrieval trajectories | Dropped the daemon server and async LLM sidecar queue (avoiding dedup fragmentation and lag); implemented deterministic on-demand `read --level L0\|L1\|L2`, `overview`, and `recall --folder/--trace` with zero drift |
-| [Mem0](https://github.com/mem0ai/mem0) | `expiration_date` soft expiration, write-time conflict resolution (`ADD/UPDATE/NOOP`) and metadata/date-range filters | Dropped the vector/graph DBs and background LLM auto-extraction (avoiding junk facts); implemented `expires` frontmatter soft-hiding, 30%–84% `possible_conflicts` hints in `remember`, and `recall --tag/--since/--until/--source` |
+| [Mem0](https://github.com/mem0ai/mem0) | `expiration_date` soft expiration, write-time conflict resolution (`ADD/UPDATE/NOOP`) and metadata/date-range filters | Dropped the vector/graph DBs and background LLM auto-extraction (avoiding junk facts); implemented `expires` frontmatter soft-hiding, `possible_conflicts` hints for different sentences with ≥30% overlap in `remember`, and `recall --tag/--since/--until/--source` |
 
 ## Quick start
 
-Zero configuration: clone it and it runs (the vault root is the repository itself, with a fictional sample vault included).
+### Obsidian observability dashboard
+
+Counters distinguish retrieval requests, returned notes, L0/L1/L2 engine reads and summary injections. Optional session/request IDs allow per-note session counts and duplicate-log removal. Missing identifiers or legacy read levels remain unattributed or unknown; missing files do not count as successful reads. These counters do not establish model adoption.
+
+Run `python3 meta/memory_cli.py dashboard` to generate `记忆交互看板.md` and `meta/memory-dashboard.html` in the configured vault. The page includes retrieval/read/write counts, per-note usage, Git changes, pending files, latency and health checks. Git history can be backfilled; usage starts when event recording is enabled. Retrieval means a note was returned, not necessarily adopted by the model.
+
+Enable **Embed HTML** from Obsidian's community marketplace to use the activity heatmap, search, category filters and sorting inside the note. On macOS, `python3 meta/memory_cli.py dashboard --install-auto-refresh` registers a daily 08:00 job in the system's local timezone. Each run exits after generation; no persistent watcher or polling runs between updates. Events continue to accumulate immediately. Unchanged output and dashboard-only Git backups do not rewrite the page. No model calls, server or CDN are needed. Use `--remove-auto-refresh` to remove the schedule.
+
+Local events and JSON live under `.memory-runtime/` (Git-ignored). They omit raw queries, note bodies and exception messages. Set `MEMORY_CLIENT=Codex` to label callers or `MEMORY_EVENTS_DISABLED=1` to disable recording. Reconnect existing MCP processes to load the instrumentation. Linked vaults also need a `meta/memory_dashboard.py` symlink and their own `.memory-runtime/` ignore rule. See [dashboard setup and metric definitions](docs/dashboard.md).
+
+Zero configuration: clone it and it runs (the vault root is the repository itself, with a fictional sample vault included). When the five Python entry files are symlinked into another vault's `meta/`, defaults stay relative to that vault; explicit environment variables still take priority.
 
 ```bash
 git clone https://github.com/<you>/obsidian-agent-memory.git
@@ -167,12 +177,20 @@ By default, register only `SessionStart`. For existing integrations, remove only
 
 ## Performance & tests
 
-- **Pure-Python performance** (zero third-party dependencies, no on-disk cache): the engine maintains an in-memory cache validated by `(mtime_ns, ctime_ns, size, ino)` for `Note` objects, the link graph and the 4-gram dedup inverted index, plus substring prefiltering in `_lexical`. On a real ~150-note / 1 MB vault, warm MCP calls take roughly **3–6 ms** for `recall`, **1.4 ms** for `overview`, **0.9 ms** for `read --level L1` and **0.7 ms** for `dedupe` (short-lived CLI runs ~40–70 ms end-to-end).
-- **68 regression checks**: fixed fixtures cover multi-term recall, English singular/plural matching, five relation types, the Codex hook protocol, L0/L1/L2 progressive reading, directory overviews, folder/metadata filters, white-box retrieval traces, soft expiration, conflict candidate hints, relative-time guard/auto-anchoring, `max_chars` output budgets, cross-folder append isolation, atomic writes, `doctor` health checks, per-session hook dedup and in-memory stat-cache invalidation. Writes run against temporary fixtures or copies. Real-corpus calibration checks are **skipped automatically** in a sample-only checkout (45 pass, 23 skip).
+- **Pure-Python performance**: zero third-party dependencies, with stat-validated in-memory caches. On December 6, 2026, 60 warm calls alternating six queries against a real ~150-note corpus measured a **5.55 ms median** and **9.13 ms P95** for `recall`. Results depend on corpus, queries and host.
+- **77 regression checks** cover the existing engine plus corrections, numeric punctuation and flags, 24 concurrent appends from six processes, entry-level date/source filtering, Chinese body/paraphrase recall, reinjection after updates/compaction, evaluation metrics and symlink entry vault/index isolation. Writes use temporary vaults; 23 personal-corpus checks are skipped in the public sample checkout.
+- **Retrieval evaluation**: `python3 meta/evaluate_recall.py` runs 16 fixed cases in a temporary corpus and reports Recall@k, MRR@k, negative-query false positives and forbidden-result hits. Use `--cases <JSON>` for another dataset: `notes` creates a temporary corpus; omitting it reads the configured stores. Cases contain `query` and `expected` slugs, with optional `filters`, `store` and `forbidden` slugs. The current small fixture scores 1 for Recall@3 and MRR@3, with no negative false positives; this is a regression result, not a general semantic benchmark.
+
+### Write and update semantics
+
+- `remember` and `link` serialize read/modify/write transactions using `.memory-engine.lock` in the vault root. Add it to existing vaults' `.gitignore`; do not delete it during use. OS locks are released on process exit. This coordinates cooperating engine processes on one machine, not manual Obsidian edits or cross-machine sync.
+- Appends preserve original `created`/`source` and refresh `updated`/`description`. Date and source filters jointly select the initial section and dated append sections, including existing append records; only matching sections contribute lexical evidence and returned excerpts.
+- Rare Chinese body phrases can seed recall. Limited search-term normalization and nearby phrase matching support different wording while retaining negative-query checks.
+- Hook dedup uses store, path and content revision. Updated notes are reinjected; `SessionStart` clears the session's previous injection state after resume or compaction.
 
 ## Known limits (when to move to something stronger)
 
-- Deduplication is literal (4-gram): the same fact phrased differently will not be detected — that needs semantic vectors.
+- Only identical sentences are deduplicated. Paraphrases can be stored twice; similarity supplies conflict candidates and the agent decides the current facts.
 - Recall is lexical + graph: a fact buried deep in the body of a note and described with entirely different words can be missed.
 - Single-user only: no multi-tenant isolation, no ACLs, no team-wide provisioning (that is [TAM](https://github.com/TencentCloud/TencentDB-Agent-Memory)'s battlefield).
 

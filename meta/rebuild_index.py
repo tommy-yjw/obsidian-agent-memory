@@ -14,7 +14,7 @@ import re
 import sys
 import tempfile
 
-VAULT = pathlib.Path(__file__).resolve().parent.parent
+VAULT = pathlib.Path(__file__).absolute().parent.parent
 SECTIONS = [
     ("Entities", "语义记忆"),
     ("Patterns", "程序记忆"),

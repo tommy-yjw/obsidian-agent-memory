@@ -1,5 +1,12 @@
 # Python 字节码缓存(meta/ 下引擎的副产物)
 __pycache__/
+.memory-engine.lock
+.memory-runtime/
+
+# 本地生成的看板含个人记忆元数据,仅保留生成器
+/meta/memory-dashboard.html
+/记忆交互看板.md
+/meta/*.bak-*
 
 # Obsidian 运行时状态
 .obsidian/workspace.json

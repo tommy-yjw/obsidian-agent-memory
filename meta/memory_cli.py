@@ -9,16 +9,18 @@
                                                 写一条记忆:已知的事实自动跳过,只写新的
   link     <源slug> <目标slug> <类型> "<说明>"     记一条带类型的边
   index                                        看总索引
+  dashboard                                    生成 Obsidian 交互看板
 
 公共参数:--store vault|study|all(默认 vault;recall、search 默认 all);--json 输出结构化结果。
 remember 的 --text 不给时从标准输入读;--link 可重复,写法 "目标slug:类型:说明"。
 """
 import argparse
 import json
+import os
 import pathlib
 import sys
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+sys.path.insert(0, str(pathlib.Path(__file__).absolute().parent))
 import memory_engine as e  # noqa: E402
 
 
@@ -137,7 +139,24 @@ def main(argv=None):
     p.add_argument("--store", default="all")
     p.add_argument("--json", action="store_true")
 
+    p = sub.add_parser("dashboard", help="生成 Obsidian 交互看板")
+    p.add_argument("--vault", help="覆盖 MEMORY_VAULT_ROOT")
+    p.add_argument("--json", action="store_true")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--watch", action="store_true", help="监听文件变化并自动刷新（macOS）")
+    mode.add_argument("--install-auto-refresh", action="store_true", help="安装每日 08:00 刷新（macOS 本地时间）")
+    mode.add_argument("--remove-auto-refresh", action="store_true", help="停止并移除后台刷新（macOS）")
+
+    for command in sub.choices.values():
+        command.add_argument("--session-id", default=None, help="调用方会话 ID(仅哈希写入事件)")
+        command.add_argument("--request-id", default=None, help="单次逻辑请求 ID;新请求/重试使用新 ID")
+
     args = ap.parse_args(argv)
+    with e.observation_context(session_id=args.session_id, request_id=args.request_id):
+        return _execute(args)
+
+
+def _execute(args):
     try:
         if args.cmd == "recall":
             r = e.recall(args.query, store=args.store, limit=args.limit,
@@ -176,6 +195,20 @@ def main(argv=None):
         elif args.cmd == "doctor":
             r = e.doctor(args.store)
             print(json.dumps(r, ensure_ascii=False, indent=1) if args.json else e.format_doctor(r))
+        elif args.cmd == "dashboard":
+            import memory_dashboard
+            if args.vault:
+                os.environ["MEMORY_VAULT_ROOT"] = str(pathlib.Path(args.vault).absolute())
+            if args.watch:
+                memory_dashboard.watch()
+                return 0
+            if args.install_auto_refresh or args.remove_auto_refresh:
+                result = memory_dashboard.configure_auto_refresh(args.install_auto_refresh)
+                print(json.dumps(result, ensure_ascii=False, indent=1))
+                return 0
+            snapshot = memory_dashboard.generate(args.vault)
+            result = {"path": str(e.root("vault") / "meta" / "memory-dashboard.html"), "total": snapshot["total"], "recalls": snapshot["usage"]["recalls"]}
+            print(json.dumps(result, ensure_ascii=False, indent=1) if args.json else "看板已生成: %s（%d 篇记忆，%d 次召回）" % (result["path"], result["total"], result["recalls"]))
     except ValueError as ex:
         print("error: %s" % ex, file=sys.stderr)
         return 2
