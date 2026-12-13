@@ -10,8 +10,12 @@
 semantic 语义相似 / supersedes 替代。正文里的普通 [[wikilink]] 一律视为 entity 边;
 Sessions/ 笔记里的链接另派生为 temporal 边(带日期)。
 
-只用标准库,兼容 Python 3.9(ZCode 钩子用系统自带解释器)。
-库根目录可用环境变量 MEMORY_VAULT_ROOT / MEMORY_STUDY_ROOT 覆盖。
+只用标准库,兼容 Python 3.9(钩子用系统自带解释器)。
+库根解析:MEMORY_VAULT_ROOT / MEMORY_STUDY_ROOT 显式指定 > MEMORY_DEFAULT_* 配置级默认 >
+本地配置文件(脚本同目录 local_defaults.json,或用户级 ~/.config/obsidian-memory/local_defaults.json)
+> 脚本所在库 > 报错留痕。仓库不内置任何机器专属路径:默认根只能由使用者配置。
+根无效(不存在或缺少 vault 结构)一律报错并留痕(.memory-runtime/failures.log),
+绝不悄悄改用别的目录;仓库自带的样例影子库只允许显式指定(SAMPLE_VAULT.md 标识)。
 """
 from __future__ import annotations
 
@@ -38,7 +42,14 @@ sys.path.insert(0, str(pathlib.Path(__file__).absolute().parent))
 from rebuild_index import parse_kv, split_frontmatter  # noqa: E402  解析只留一份实现
 
 REPO_ROOT = pathlib.Path(__file__).absolute().parent.parent
-DEFAULT_ROOTS = {"vault": REPO_ROOT, "study": REPO_ROOT / "study"}
+SCRIPT_ROOT = REPO_ROOT  # 脚本所在目录的上一级:库侧软链运行时即真实库根
+LOCAL_DEFAULTS_FILENAME = "local_defaults.json"      # 本地默认配置(不进版本库)
+LOCAL_DEFAULTS_TEMPLATE = "local_defaults.example.json"  # 本地默认配置模板(进版本库)
+USER_DEFAULTS_RELATIVE = ("config", "obsidian-memory", LOCAL_DEFAULTS_FILENAME)  # 用户级默认配置
+DEFAULT_ROOTS = {"vault": None, "study": None}  # 内置默认根为空:默认根只来自配置
+VAULT_REQUIRED_FILES = ("Index.md", "AGENTS.md")
+VAULT_REQUIRED_DIRS = ("meta",) + ("Entities", "Patterns", "Mistakes", "Decisions", "Sessions")
+SAMPLE_MARKER = "SAMPLE_VAULT.md"  # 仓库自带样例影子库的标识文件:带它的根只能显式使用
 FOLDERS = {  # 文件夹 → (中文类型, 用作 tag)
     "Entities": "语义记忆",
     "Patterns": "程序记忆",
@@ -141,11 +152,218 @@ def clear_cache():
     _DEDUPE_CACHE.clear()
 
 
+class VaultRootError(ValueError):
+    """库根无效:路径不存在,或缺少 vault 结构(且不许悄悄改用别的目录)。"""
+
+
+def vault_structure_missing(path):
+    """返回 path 缺失的 vault 结构项(严格检查:Index.md / AGENTS.md / meta/ / 五层目录)。"""
+    path = pathlib.Path(path)
+    if not path.exists():
+        return ["<路径不存在>"]
+    if not path.is_dir():
+        return ["<不是目录>"]
+    missing = [name for name in VAULT_REQUIRED_FILES if not (path / name).is_file()]
+    missing += [name + "/" for name in VAULT_REQUIRED_DIRS if not (path / name).is_dir()]
+    return missing
+
+
+def looks_like_vault(path):
+    """宽松判断:目录存在且至少有一个 vault 特征(入口文件 / meta/ / 五层目录之一)。"""
+    path = pathlib.Path(path)
+    if not path.is_dir():
+        return False
+    if any((path / name).is_file() for name in ("Index.md", "AGENTS.md", "CLAUDE.md")):
+        return True
+    if (path / "meta").is_dir():
+        return True
+    return any((path / name).is_dir() for name in VAULT_REQUIRED_DIRS)
+
+
+def is_sample_root(path):
+    """上游仓库自带的样例影子库:仓库根带 SAMPLE_VAULT.md 标识,只允许显式使用。"""
+    return (pathlib.Path(path) / SAMPLE_MARKER).is_file()
+
+
+def local_defaults_candidates():
+    """本地默认配置候选位置(按优先级):显式指定 > 脚本同目录 > 用户级配置目录。
+
+    两者都是**本机专属**文件:不进版本库,只告诉引擎「这台机器上的默认库根在哪」。
+    设置 MEMORY_LOCAL_DEFAULTS_FILE 时只认这一个文件(便于测试与多套配置切换)。
+    """
+    explicit = os.environ.get("MEMORY_LOCAL_DEFAULTS_FILE")
+    if explicit:
+        return [pathlib.Path(explicit).expanduser()]
+    here = pathlib.Path(__file__).absolute().parent / LOCAL_DEFAULTS_FILENAME
+    user = pathlib.Path(os.path.expanduser("~")).joinpath(*USER_DEFAULTS_RELATIVE)
+    return [here, user]
+
+
+def load_local_defaults():
+    """读取本地默认配置:返回 (配置字典, 用到的文件路径);没有或读不了就返回 ({}, None)。"""
+    for path in local_defaults_candidates():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict):
+            return data, path
+    return {}, None
+
+
+def local_defaults_signature():
+    """本地默认配置的指纹(路径 + 修改时间):配置变了,根解析缓存要失效。"""
+    signature = []
+    for path in local_defaults_candidates():
+        try:
+            stamp = path.stat().st_mtime_ns
+        except OSError:
+            stamp = 0
+        signature.append((str(path), stamp))
+    return tuple(signature)
+
+
+def configured_default_root(store):
+    """配置级默认根:MEMORY_DEFAULT_* 环境变量 > 本地配置文件。没有配置返回 None。"""
+    env_name = "MEMORY_DEFAULT_VAULT_ROOT" if store == "vault" else "MEMORY_DEFAULT_STUDY_ROOT"
+    value = os.environ.get(env_name)
+    if value:
+        return pathlib.Path(value).expanduser()
+    data, _ = load_local_defaults()
+    key = "vault_root" if store == "vault" else "study_root"
+    value = data.get(key)
+    if value:
+        return pathlib.Path(str(value)).expanduser()
+    return None
+
+
+def _runtime_dir():
+    """运行时日志目录:脚本所在库根下(仓库侧=仓库,.gitignore 已忽略;库侧=真实 vault)。"""
+    return SCRIPT_ROOT / ".memory-runtime"
+
+
+def _log_root_event(kind, store, path, reason, source=None, missing=None, sample=False):
+    """把根解析异常写进既有的失败/事件日志:失败一次也要留下可查痕迹。"""
+    entry = {
+        "time": datetime.datetime.now().astimezone().isoformat(timespec="milliseconds"),
+        "kind": kind, "store": store, "path": str(path), "reason": reason,
+        "source": source, "missing": missing or [], "sample": bool(sample),
+        "client": os.environ.get("MEMORY_CLIENT", "unknown")[:40],
+    }
+    runtime = _runtime_dir()
+    try:
+        runtime.mkdir(parents=True, exist_ok=True)
+        with (runtime / "failures.log").open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n")
+        events = runtime / "events"
+        events.mkdir(parents=True, exist_ok=True)
+        with (events / (datetime.datetime.now().strftime("%Y-%m") + ".jsonl")).open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({
+                "v": 1, "id": uuid.uuid4().hex, "time": entry["time"],
+                "operation": "root_resolution", "status": "error",
+                "duration_ms": 0, "client": entry["client"], "notes": [],
+                "request_id": _event_identifier("request_id") or uuid.uuid4().hex,
+                "session_id": _event_identifier("session_id"),
+                "root": str(path), "store": store, "reason": reason, "missing": missing or [],
+            }, ensure_ascii=False, separators=(",", ":")) + "\n")
+    except OSError:
+        pass  # 留痕失败不能反过来炸掉调用方
+    return entry
+
+
+_ROOT_CACHE = {}
+_ROOT_FAILURES = set()
+
+
+def _fail_root(store, path, reason, source, missing=None, sample=False):
+    key = (store, str(path), reason, source)
+    message = ("无效记忆库根:%s(来源:%s)%s\n  缺少:%s\n"
+               "  修复:设置 MEMORY_VAULT_ROOT=<库路径>(或 MEMORY_DEFAULT_VAULT_ROOT,"
+               "或在本目录写 %s 的 vault_root 字段;也可用 memory_cli --vault <路径> 显式指定)。"
+               "引擎不会自动改用其他目录。" % (
+                   path, source, "  [样例影子库,非真实记忆库]" if sample else "",
+                   ", ".join(missing) if missing else "未知",
+                   LOCAL_DEFAULTS_FILENAME))
+    if key not in _ROOT_FAILURES:
+        _ROOT_FAILURES.add(key)
+        _log_root_event("root_error", store, path, message, source=source, missing=missing, sample=sample)
+    raise VaultRootError(message)
+
+
+def _resolve_store_root(store):
+    """解析库根。优先级:显式 env > 配置 env > 本地配置文件 > 脚本所在库 > 报错留痕。
+
+    显式/配置指定的根无效 → 报错并留痕,绝不悄悄换到别的目录;隐式候选不成立 → 记一笔再往下找。
+    """
+    env_name = "MEMORY_VAULT_ROOT" if store == "vault" else "MEMORY_STUDY_ROOT"
+    cfg_env_name = "MEMORY_DEFAULT_VAULT_ROOT" if store == "vault" else "MEMORY_DEFAULT_STUDY_ROOT"
+
+    candidates = []  # (来源说明, 路径)
+    explicit = os.environ.get(env_name)
+    if explicit:
+        candidates.append(("env:" + env_name, pathlib.Path(explicit).expanduser()))
+    config_env = os.environ.get(cfg_env_name)
+    if config_env:
+        candidates.append(("env:" + cfg_env_name, pathlib.Path(config_env).expanduser()))
+    else:
+        data, source_path = load_local_defaults()
+        key = "vault_root" if store == "vault" else "study_root"
+        value = data.get(key)
+        if value:
+            candidates.append(("file:" + str(source_path), pathlib.Path(str(value)).expanduser()))
+
+    for source, path in candidates:
+        if store == "vault":
+            # 指定了就是使用者自己的库:同样要求完整 vault 结构,否则报错留痕(不静默换目录)。
+            missing = vault_structure_missing(path)
+            if missing:
+                _fail_root(store, path, "指定的库根缺少 vault 结构", source, missing=missing)
+            if is_sample_root(path):
+                _log_root_event("sample_root", store, path, "显式使用上游样例影子库", source=source, sample=True)
+                try:
+                    sys.stderr.write("[memory] 注意:当前库根是上游仓库自带的样例影子库(%s),不是真实记忆库。\n" % path)
+                except Exception:
+                    pass
+        else:
+            if not path.is_dir():
+                # 学习库是辅助库:缺失只记一笔,按空库处理,不阻断主流程。
+                _log_root_event("study_root_missing", store, path,
+                                "指定的学习库路径不存在,按空库处理", source=source)
+        return path
+
+    # 隐式候选:脚本所在库(vault 侧是软链 → 真实库);样例影子库一律跳过
+    if store == "vault":
+        script_root = SCRIPT_ROOT
+        if is_sample_root(script_root):
+            _log_root_event("skip_candidate", store, script_root,
+                            "跳过上游仓库样例影子库(仅显式传入时才可用)", source="script")
+        elif looks_like_vault(script_root):
+            return script_root
+        else:
+            _log_root_event("skip_candidate", store, script_root,
+                            "脚本所在目录不具备 vault 结构,跳过", source="script")
+        # 没有任何可用候选:报错留痕,绝不悄悄回落到样例影子库。
+        _fail_root(store, "<未配置>", "未配置默认库根(既无环境变量也无本地配置文件)", "builtin",
+                   missing=["MEMORY_VAULT_ROOT", "MEMORY_DEFAULT_VAULT_ROOT", LOCAL_DEFAULTS_FILENAME])
+
+    # 学习库:没有配置就用脚本所在库的 study/ 子目录(不存在就按空库处理)。
+    fallback = SCRIPT_ROOT / "study"
+    if not fallback.is_dir():
+        _log_root_event("skip_candidate", store, fallback, "默认学习库路径不存在,按空库处理", source="builtin")
+    return fallback
+
+
 def root(store):
-    if store not in DEFAULT_ROOTS:
+    if store not in ("vault", "study"):
         raise ValueError("未知记忆库: %s(可选 vault / study)" % store)
-    env = "MEMORY_VAULT_ROOT" if store == "vault" else "MEMORY_STUDY_ROOT"
-    return pathlib.Path(os.environ.get(env) or DEFAULT_ROOTS[store])
+    key = (store, os.environ.get("MEMORY_VAULT_ROOT"), os.environ.get("MEMORY_STUDY_ROOT"),
+           os.environ.get("MEMORY_DEFAULT_VAULT_ROOT"), os.environ.get("MEMORY_DEFAULT_STUDY_ROOT"),
+           local_defaults_signature())
+    cached = _ROOT_CACHE.get(key)
+    if cached is None:
+        cached = _resolve_store_root(store)
+        _ROOT_CACHE[key] = cached
+    return cached
 
 
 def stores_of(store):

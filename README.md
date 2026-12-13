@@ -118,7 +118,7 @@ $ python3 meta/memory_cli.py remember --title sample-tool-preference --folder Pa
 
 ## 快速开始
 
-零配置:clone 下来就能用(库根 = 仓库自身,内置虚构样例)。将五个 Python 入口文件软链到另一库的 `meta/` 时,默认根目录保留为软链所在库;显式环境变量仍优先。
+零配置:clone 下来就能跑。默认库根由配置决定(见下面「库根解析」):设好 `MEMORY_VAULT_ROOT` 或写一份本地配置文件即指向你自己的库;仓库自带的样例影子库只在**显式指定**时才可访问。将五个 Python 入口文件软链到另一库的 `meta/` 时,默认根目录保留为软链所在库;显式环境变量仍优先。
 
 ```bash
 git clone https://github.com/<you>/obsidian-agent-memory.git
@@ -154,6 +154,36 @@ macOS 可执行 `python3 meta/memory_cli.py dashboard --install-auto-refresh` �
 export MEMORY_VAULT_ROOT=/path/to/your/vault
 ```
 
+### 库根解析(默认根与失效处理)
+
+库根按下面的优先级解析,**显式指定永远优先**:
+
+1. `MEMORY_VAULT_ROOT` / `MEMORY_STUDY_ROOT`(环境变量)——显式指定;
+2. `MEMORY_DEFAULT_VAULT_ROOT` / `MEMORY_DEFAULT_STUDY_ROOT`——配置级默认;
+3. 本地配置文件:`meta/local_defaults.json`(脚本同目录)或 `~/.config/obsidian-memory/local_defaults.json`;
+4. 脚本所在库(`meta/` 的上一级:vault 侧软链运行时即真实库);带 `SAMPLE_VAULT.md` 标识的样例影子库在这一档被跳过;
+5. 都没有 → **报错并留痕**,绝不静默回落到样例影子库。
+
+仓库**不内置任何机器专属路径**:默认根只能由使用者配置(环境变量或本地配置文件)。
+
+**配置本机默认根**(推荐做法,不用改任何 hook / MCP 配置):
+
+```bash
+cp meta/local_defaults.example.json meta/local_defaults.json   # 模板在仓库里,实际文件已被 .gitignore 忽略
+# 然后把 meta/local_defaults.json 改成你自己的路径:
+#   { "vault_root": "/path/to/your/vault", "study_root": "/path/to/your/study-notes" }
+```
+
+也可以用 `MEMORY_LOCAL_DEFAULTS_FILE=/path/to/your.json` 指向别的配置文件(此时只认这一个文件);
+`MEMORY_DEFAULT_VAULT_ROOT` 的优先级高于本地配置文件。
+
+**根无效(路径不存在,或缺少 vault 结构:`Index.md` / `AGENTS.md` / `meta/` 与五层目录)时**:
+CLI 以退出码 2 并在 stderr 报错;MCP 返回 `error: …`;会话钩子保持 fail-open(不挡宿主),但会在 stderr 与
+`<库根>/.memory-runtime/failures.log`、`events/*.jsonl` 留下可查痕迹。**任何情况下都不会悄悄改用另一个目录**,
+也不会回落到仓库自带的样例影子库。学习库(`MEMORY_STUDY_ROOT`)是辅助库:路径缺失只记一笔日志,按空库处理,不阻断主流程。
+
+> 仓库自带的样例影子库(`SAMPLE_VAULT.md`)现在只是「显式指定才可访问」的演示数据,定位与操作见 [SAMPLE_VAULT.md](SAMPLE_VAULT.md)。
+
 **Codex 接入**:已支持本地 CLI / 桌面端的 AGENTS、MCP 和会话钩子。按 [Codex 接入指南](docs/codex.md)配置,内附可复制的 TOML / hooks.json 示例。
 
 **Antigravity 接入**:可打包为全局插件 `~/.gemini/config/plugins/obsidian-memory/`（内置 `mcp_config.json`、`rules/AGENTS.md` 与适配 `injectSteps` 协议的钩子脚本），在 Customizations 页面一键启停。默认只注册 `SessionStart` 的 `prime`,不注册 `PreInvocation` 的 `remind`。
@@ -183,7 +213,7 @@ export MEMORY_VAULT_ROOT=/path/to/your/vault
 ## 性能与测试
 
 - **纯 Python 性能**:无外部依赖,派生内容使用进程内 stat 缓存。2026-12-06 在约 150 篇真实记忆上用六种查询交替执行 60 次,预热后 `recall` 中位数 **5.55 ms**,P95 **9.13 ms**。结果受语料、查询和运行环境影响。
-- **77 项回归测试**:覆盖原有检索、图关系、渐进读取与治理行为,新增事实更正、数字与参数区别、六进程 24 条并发追加、追加段日期/来源隔离、中文正文和换说法召回、笔记更新与压缩后重新注入、效果评测指标与软链入口的库路径及索引隔离。写操作只在临时库运行;依赖个人语料的 23 项在公开样例库中自动跳过。
+- **88 项回归测试**(`meta/tests/test_memory_engine.py`,另有看板与注入计量各一套):覆盖原有检索、图关系、渐进读取与治理行为,新增事实更正、数字与参数区别、六进程 24 条并发追加、追加段日期/来源隔离、中文正文和换说法召回、笔记更新与压缩后重新注入、效果评测指标、软链入口的库路径及索引隔离、库根解析(显式指定 > 配置 > 本地配置文件 > 脚本所在库 > 报错留痕)与无效根的报错留痕。写操作只在临时库运行;依赖个人语料的断言在公开样例库中自动跳过。
 - **效果评测**:`python3 meta/evaluate_recall.py` 在独立临时样例库运行 16 个固定问题,报告 Recall@k、MRR@k、无关问题误触率及禁止结果命中数。`--cases <JSON路径>` 可换评测集;包含 `notes` 时临时建库,不含时只读环境变量指定的现有库。每个 case 包含 `query`、`expected` slug 列表,可附 `filters`、`store` 和 `forbidden` slug 列表。当前样例 Recall@3 与 MRR@3 均为 1,误触率为 0;这是小样例回归结果,不代表通用语义理解能力。
 
 ### 写入与更新语义

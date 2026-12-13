@@ -1,0 +1,5 @@
+{
+  "_comment": "本机默认库根配置模板。复制成 meta/local_defaults.json(已被 .gitignore 忽略)后按需填写;两个键都可省略。",
+  "vault_root": "/path/to/your/memory-vault",
+  "study_root": "/path/to/your/study-notes"
+}

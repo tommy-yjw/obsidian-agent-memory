@@ -42,7 +42,10 @@ def _json(obj):
 @mcp.tool()
 def memory_search(query: str, store: str = "all", limit: int = 10, max_chars: int = 12000) -> str:
     """全文关键词检索(rg)。store: vault=主记忆库 / study=学习笔记库 / all。max_chars 控制输出字符预算(默认 12000,0=不限)。返回 文件:行号 + 命中行;拿到路径后用 memory_read 按行号展开。"""
-    return e.search(query, store, limit, max_chars=max_chars)
+    try:
+        return e.search(query, store, limit, max_chars=max_chars)
+    except ValueError as ex:
+        return "error: %s" % ex
 
 
 @mcp.tool()
@@ -135,7 +138,10 @@ def memory_doctor(store: str = "all") -> str:
 @mcp.tool()
 def memory_index(store: str = "vault") -> str:
     """读取记忆库总索引。vault=Index.md 全文(每条一行摘要);study=学习库文件清单。"""
-    return e.index(store)
+    try:
+        return e.index(store)
+    except ValueError as ex:
+        return "error: %s" % ex
 
 
 if __name__ == "__main__":

@@ -48,6 +48,12 @@ def corpus(notes):
         return
     with tempfile.TemporaryDirectory(prefix="recall-evaluation-") as temporary:
         vault = pathlib.Path(temporary)
+        # 引擎会校验库根结构:入口文件 + meta/ + 五层目录都要在。
+        (vault / "meta").mkdir(parents=True, exist_ok=True)
+        for folder in engine.FOLDERS:
+            (vault / folder).mkdir(exist_ok=True)
+        (vault / "Index.md").write_text("# Index\n", encoding="utf-8")
+        (vault / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
         for note in notes:
             path = vault / note.get("folder", "Entities") / (note["slug"] + ".md")
             path.parent.mkdir(parents=True, exist_ok=True)

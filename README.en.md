@@ -129,7 +129,7 @@ Enable **Embed HTML** from Obsidian's community marketplace to use the activity 
 
 Local events and JSON live under `.memory-runtime/` (Git-ignored). They omit raw queries, note bodies and exception messages. Set `MEMORY_CLIENT=Codex` to label callers or `MEMORY_EVENTS_DISABLED=1` to disable recording. Reconnect existing MCP processes to load the instrumentation. Linked vaults also need a `meta/memory_dashboard.py` symlink and their own `.memory-runtime/` ignore rule. See [dashboard setup and metric definitions](docs/dashboard.md).
 
-Zero configuration: clone it and it runs (the vault root is the repository itself, with a fictional sample vault included). When the five Python entry files are symlinked into another vault's `meta/`, defaults stay relative to that vault; explicit environment variables still take priority.
+Zero configuration: clone it and it runs. The default vault root comes from your configuration (see "Vault root resolution" below): set `MEMORY_VAULT_ROOT` or write a local defaults file to point at your own vault; the sample shadow vault shipped in this repository is only reachable when you point at it explicitly. When the five Python entry files are symlinked into another vault's `meta/`, defaults stay relative to that vault; explicit environment variables still take priority.
 
 ```bash
 git clone https://github.com/<you>/obsidian-agent-memory.git
@@ -148,6 +148,30 @@ python3 meta/tests/test_memory_engine.py # regression tests
 ```bash
 export MEMORY_VAULT_ROOT=/path/to/your/vault
 ```
+
+### Vault root resolution (default root and invalid roots)
+
+Roots resolve in this order; an explicit setting always wins:
+
+1. `MEMORY_VAULT_ROOT` / `MEMORY_STUDY_ROOT`;
+2. `MEMORY_DEFAULT_VAULT_ROOT` / `MEMORY_DEFAULT_STUDY_ROOT`;
+3. a local configuration file: `meta/local_defaults.json` (next to the scripts) or `~/.config/obsidian-memory/local_defaults.json`;
+4. the vault that contains the running scripts (a symlinked `meta/` keeps its own vault) — a root marked by `SAMPLE_VAULT.md` (the repository's sample shadow vault) is skipped here;
+5. nothing configured → **error plus a trace**, never a silent fallback to the sample shadow vault.
+
+The repository ships **no machine-specific path**: the default root can only come from an environment variable or a local configuration file.
+
+**Configure this machine's default root** (no hook or MCP configuration change needed):
+
+```bash
+cp meta/local_defaults.example.json meta/local_defaults.json   # template is in the repo; the real file is .gitignore'd
+# then point it at your own paths:
+#   { "vault_root": "/path/to/your/vault", "study_root": "/path/to/your/study-notes" }
+```
+
+`MEMORY_LOCAL_DEFAULTS_FILE=/path/to/your.json` points at another configuration file (only that file is then used); `MEMORY_DEFAULT_VAULT_ROOT` takes priority over the local configuration file.
+
+**When a root is invalid** (missing, or without vault structure: `Index.md` / `AGENTS.md` / `meta/` and the five memory folders), the CLI exits with code 2 and explains the problem on stderr; MCP returns `error: …`; session hooks stay fail-open (they never block the host) but leave a trace on stderr and in `<vault>/.memory-runtime/failures.log` plus `events/*.jsonl`. The engine never silently switches to another directory and never falls back to the repository's sample shadow vault.
 
 **Codex integration**: local CLI and desktop sessions support AGENTS, MCP, and session hooks. See the [Codex setup guide (Chinese)](docs/codex.md), with copyable [TOML](docs/codex/config.toml.example) and [hooks.json](docs/codex/hooks.json.example) examples.
 

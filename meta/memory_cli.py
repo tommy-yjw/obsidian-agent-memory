@@ -69,6 +69,8 @@ def _link_text(r):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="记忆库命令行", formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--vault", default=None,
+                    help="覆盖库根(等同 MEMORY_VAULT_ROOT);不设时按库根解析顺序(环境变量 > 本地配置文件 > 脚本所在库)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p = sub.add_parser("recall", help="图遍历 + 词面匹配召回")
@@ -140,7 +142,7 @@ def main(argv=None):
     p.add_argument("--json", action="store_true")
 
     p = sub.add_parser("dashboard", help="生成 Obsidian 交互看板")
-    p.add_argument("--vault", help="覆盖 MEMORY_VAULT_ROOT")
+    p.add_argument("--vault", dest="dashboard_vault", help="覆盖 MEMORY_VAULT_ROOT")
     p.add_argument("--json", action="store_true")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--watch", action="store_true", help="监听文件变化并自动刷新（macOS）")
@@ -152,6 +154,8 @@ def main(argv=None):
         command.add_argument("--request-id", default=None, help="单次逻辑请求 ID;新请求/重试使用新 ID")
 
     args = ap.parse_args(argv)
+    if getattr(args, "vault", None):
+        os.environ["MEMORY_VAULT_ROOT"] = str(pathlib.Path(args.vault).expanduser().absolute())
     with e.observation_context(session_id=args.session_id, request_id=args.request_id):
         return _execute(args)
 
@@ -197,8 +201,8 @@ def _execute(args):
             print(json.dumps(r, ensure_ascii=False, indent=1) if args.json else e.format_doctor(r))
         elif args.cmd == "dashboard":
             import memory_dashboard
-            if args.vault:
-                os.environ["MEMORY_VAULT_ROOT"] = str(pathlib.Path(args.vault).absolute())
+            if getattr(args, "dashboard_vault", None):
+                os.environ["MEMORY_VAULT_ROOT"] = str(pathlib.Path(args.dashboard_vault).expanduser().absolute())
             if args.watch:
                 memory_dashboard.watch()
                 return 0
@@ -206,7 +210,7 @@ def _execute(args):
                 result = memory_dashboard.configure_auto_refresh(args.install_auto_refresh)
                 print(json.dumps(result, ensure_ascii=False, indent=1))
                 return 0
-            snapshot = memory_dashboard.generate(args.vault)
+            snapshot = memory_dashboard.generate(getattr(args, "dashboard_vault", None))
             result = {"path": str(e.root("vault") / "meta" / "memory-dashboard.html"), "total": snapshot["total"], "recalls": snapshot["usage"]["recalls"]}
             print(json.dumps(result, ensure_ascii=False, indent=1) if args.json else "看板已生成: %s（%d 篇记忆，%d 次召回）" % (result["path"], result["total"], result["recalls"]))
     except ValueError as ex:

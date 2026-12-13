@@ -134,4 +134,12 @@ def main():
     print(f"Index.md rebuilt: {total} 条 |", ", ".join(f"{k}={v}" for k, v in counts.items()))
 
 if __name__ == "__main__":
+    # 独立运行(不经 memory_engine)也走同一套根解析:显式 env > 脚本所在库 > 内置真实库。
+    try:
+        import memory_engine
+        VAULT = memory_engine.root("vault")
+    except Exception as ex:
+        sys.exit("error: %s" % ex)
+    if not (VAULT / "Index.md").is_file():
+        sys.exit("error: %s 下没有 Index.md,先建索引再重建。" % VAULT)
     main()

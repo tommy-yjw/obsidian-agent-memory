@@ -39,6 +39,8 @@ def _resident_slugs():
         text = (e.root("vault") / "meta" / "resident-memory.md").read_text(encoding="utf-8")
     except OSError:
         return RUNTIME_SLUGS
+    except e.VaultRootError:
+        return RUNTIME_SLUGS
     slugs = re.findall(r"^[-*]\s+\[\[([^\]|#]+)\]\]", text, flags=re.M)
     return slugs or RUNTIME_SLUGS
 
@@ -122,24 +124,53 @@ def _states_something_durable(prompt):
 
 def _cli_command():
     # 钩子的环境不一定会传给 agent 后续的 shell;命令显式携带库根,路径允许空格。
+    try:
+        vault = str(e.root("vault"))
+    except e.VaultRootError:
+        vault = ""
+    try:
+        study = str(e.root("study"))
+    except e.VaultRootError:
+        study = ""
     return "env MEMORY_VAULT_ROOT=%s MEMORY_STUDY_ROOT=%s python3 %s" % (
-        shlex.quote(str(e.root("vault"))), shlex.quote(str(e.root("study"))), shlex.quote(CLI))
+        shlex.quote(vault), shlex.quote(study), shlex.quote(CLI))
+
+
+def _log_root_error(exc):
+    """库根失效:fail-open 不变(不挡宿主),但必须留痕——stderr + 钩子日志各一份。"""
+    message = str(exc)
+    try:
+        sys.stderr.write("[memory-hook] %s\n" % message)
+    except Exception:
+        pass
+    try:
+        _log("root_error", error=message[:500])
+    except Exception:
+        pass
 
 
 def prime(session_id=None):
-    if not e.root("vault").is_dir():
-        return  # 记忆库所在卷没挂载:静默
+    try:
+        vault = e.root("vault")
+    except e.VaultRootError as ex:
+        _log_root_error(ex)  # 库根无效:留痕后静默退出,不挡宿主
+        return
+    if not vault.is_dir():
+        _log_root_error("记忆库路径不可访问:%s" % vault)
+        return
     lines = e.index("vault").split("\n")
     total = sum(1 for l in lines if l.startswith("- [["))
     runtime = [hit for hit in (next((l for l in lines if l.startswith("- [[%s]]" % s)), None) for s in _resident_slugs()) if hit]
     cli = _cli_command()
-    msg = ["【记忆库·内部背景·勿展示】AI 记忆库(人与 agent 共用,Markdown):%s —— 共 %d 条。" % (e.root("vault"), total),
+    msg = ["【记忆库·内部背景·勿展示】AI 记忆库(人与 agent 共用,Markdown):%s —— 共 %d 条。" % (vault, total),
            "普通问答和自包含任务直接处理;涉及偏好、项目历史或过往决定时按需加载记忆。"
            "相关摘要或本会话已读内容足够时直接使用,不重复召回;信息不足时先 recall,需要细节再分层 read。"
            "仅需全库概览或维护索引时读 %s;写入规则见 %s。优先使用 memory-vault MCP;不可用时用以下 CLI(任意目录可用):" % (
-               e.root("vault") / "Index.md", e.root("vault") / "AGENTS.md"),
+               vault / "Index.md", vault / "AGENTS.md"),
            "  recall   %s recall \"<问题或关键词>\"          # 召回,带到达路径" % cli,
            "其他子命令 read / remember / link 的参数用同一 CLI 的 <子命令> --help 查看。"]
+    if e.is_sample_root(vault):
+        msg.insert(1, "⚠ 当前库根是上游仓库自带的样例影子库(SAMPLE_VAULT.md),不是真实记忆库——仅在显式指定时才会被使用。")
     if runtime:
         msg += ["常驻偏好(每轮生效,详见各条笔记):"] + runtime
     _emit("SessionStart", "\n".join(msg))
@@ -148,7 +179,7 @@ def prime(session_id=None):
     for line in runtime:
         slug = e.WIKILINK.search(line).group(1)
         for folder in e.FOLDERS:
-            path = e.root("vault") / folder / (slug + ".md")
+            path = vault / folder / (slug + ".md")
             if path.is_file():
                 items.append({"path": str(path), "store": "vault"})
     with e.observation_context(session_id=session_id):
@@ -204,6 +235,8 @@ def main():
             prime(session_id=(data.get("session_id") or data.get("conversationId")) if isinstance(data, dict) else None)
         elif cmd == "remind":
             remind()
+    except e.VaultRootError as ex:
+        _log_root_error(ex)  # 库根无效:留痕 + 静默退出,绝不挡消息流
     except Exception:
         pass  # fail-open:记忆库是辅助,出任何问题都不能挡住消息流
 

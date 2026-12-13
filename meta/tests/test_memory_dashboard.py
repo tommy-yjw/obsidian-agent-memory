@@ -26,6 +26,8 @@ class DashboardTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.vault = pathlib.Path(self.temp.name)
         (self.vault / "Index.md").write_text("# Index\n", encoding="utf-8")
+        (self.vault / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+        (self.vault / "meta").mkdir(exist_ok=True)
         for folder in e.FOLDERS:
             (self.vault / folder).mkdir()
         patch = mock.patch.dict(os.environ, {
