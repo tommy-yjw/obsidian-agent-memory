@@ -1,0 +1,43 @@
+{
+  "_comment": "真实语料的召回校准用例(本机私有):提问、期望命中的笔记名等。复制成 meta/tests/real_corpus_cases.json(已 gitignore,不入库)后按需填写;仓库里只保留这份格式说明。",
+  "hits": [
+    [
+      "示例:这个工具和某个同类项目是不是差不多的",
+      "sample-note-slug"
+    ]
+  ],
+  "silent": [
+    "好的",
+    "开始吧"
+  ],
+  "known_note": "sample-note-slug",
+  "graph_related": {
+    "query": "示例:某个想法能不能迁到本地工具",
+    "expect": "sample-note-slug"
+  },
+  "items_explain": {
+    "query": "示例:命令行工具改文档有什么坑"
+  },
+  "hook_remind": {
+    "query": "示例:改完前端怎么部署上线",
+    "expect": "sample-note-slug"
+  },
+  "hook_two_topics": {
+    "query": "示例:一句话里两个话题都在问",
+    "expect": [
+      "sample-note-slug",
+      "sample-other-note"
+    ]
+  },
+  "hook_rare_word": {
+    "query": "示例:某个稀有词只在正文里出现过",
+    "expect": "sample-note-slug",
+    "alt": "sample-other-note",
+    "term": "rareword"
+  },
+  "hook_preference": {
+    "query": "以后搜索一律用 X,不要再 Y",
+    "expect": "sample-note-slug",
+    "absent": "sample-unrelated-note"
+  }
+}

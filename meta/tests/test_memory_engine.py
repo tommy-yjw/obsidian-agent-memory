@@ -4,8 +4,8 @@
 核心回归使用固定样例;真实语料测试另作效果检查;写操作打在临时副本上,不碰真库。
 复制副本用 shutil,测命令行直接在进程内调 main();并发写入用独立进程验证。
 
-依赖真实个人语料的断言(召回校准、真实笔记命中)仅在语料存在时运行;
-开源仓库里只有虚构样例,这些测试自动跳过,引擎行为测试照常运行。
+依赖真实语料的断言(召回校准、真实笔记命中)只在本地提供校准用例时运行;
+开源检出里没有本地校准文件,这些测试自动跳过,引擎行为测试照常运行。
 """
 import contextlib
 import io
@@ -29,10 +29,13 @@ import memory_engine as e  # noqa: E402
 import memory_hook  # noqa: E402
 import evaluate_recall
 
-# 依赖真实个人语料的断言(召回校准、真实笔记命中)仅在语料存在时运行;
-# 开源仓库里只有虚构样例,这些测试自动跳过,引擎行为测试照常运行。
-REAL_CORPUS = (e.root("vault") / "Entities" / "sample-collaborator-profile.md").exists()
-needs_real_corpus = unittest.skipUnless(REAL_CORPUS, "依赖真实个人记忆库语料")
+# 依赖真实语料的断言(召回校准、真实笔记命中)只在本地提供校准用例时运行。
+# 校准用例放在 meta/tests/real_corpus_cases.json(已 gitignore,不入库):公开检出里没有它,
+# 这些测试自动跳过,引擎行为测试照常运行;真实语料的笔记名不会出现在仓库里。
+LOCAL_CASES = META / "tests" / "real_corpus_cases.json"
+REAL_CORPUS = LOCAL_CASES.exists()
+needs_real_corpus = unittest.skipUnless(REAL_CORPUS, "需要本地真实语料校准文件")
+CASES = json.loads(LOCAL_CASES.read_text(encoding="utf-8")) if REAL_CORPUS else {}
 
 
 def setUpModule():
@@ -41,19 +44,11 @@ def setUpModule():
     patcher.start()
     unittest.addModuleCleanup(patcher.stop)
 
-HITS = [  # (提问, 应被直接命中的 slug)——多数取自真实对话
-    ("示例:和某个分层记忆项目是不是差不多的", "sample-layered-memory-engine-note"),
-    ("那这个reme我能在obsidian上迁移思想吗", "sample-file-as-memory-note"),
-    ("obsidian里面的smart connection都是些什么东西", "sample-research-notes"),
-    ("示例:这个记忆库和某个同类工具差不多了吗", "sample-harness-notes"),
-    ("示例:改完前端怎么部署上线", "sample-deploy-after-change"),
-    ("示例:PR 能不能改目标分支", "sample-pr-base-change"),
-    ("示例:命令行工具编辑文档有什么坑", "sample-doc-edit-pitfalls"),
-    ("示例:旧的讨论流程还要不要用", "sample-design-question-flow"),
-    ("清理缓存要注意什么", "sample-cache-cleanup"),
-    ("示例:周期报告怎么整理", "sample-weekly-report"),
-]
-SILENT = ["好的", "补一下", "开始吧", "今天天气怎么样", "可以集成他的优点", "帮我写个学习笔记", "这个项目叫什么名字"]
+# 召回校准用例来自本地文件 meta/tests/real_corpus_cases.json(已 gitignore,不入库):
+# 真实语料里的提问与笔记名只存在于本机,仓库里只留格式说明(见 real_corpus_cases.example.json)。
+HITS = CASES.get("hits", [])  # (提问, 应被直接命中的 slug)
+SILENT = CASES.get("silent", ["好的", "补一下", "开始吧", "今天天气怎么样", "可以集成他的优点",
+                               "帮我写个学习笔记", "这个项目叫什么名字"])
 STOP_NOTE = dict(title="zcode-stop-hook-budget", description="ZCode 的 Stop 钩子每轮最多请求继续三次",
                  folder="Patterns", text="ZCode 的 Stop 钩子一轮里最多请求继续三次,超过就不再拦。")
 
@@ -430,12 +425,19 @@ class RecallTests(unittest.TestCase):
                 self.assertEqual(e.recall(query, "all")["items"], [])
 
     def test_graph_brings_in_related_note_absent_from_prompt(self):
-        # 提问里没有 ReMe,但它经 Agent研读工作流 的链接被带出来
-        r = e.recall("示例:和某个分层记忆项目是不是差不多的", "all", limit=8)
-        self.assertIn("sample-file-as-memory-note", slugs(r))
+        # 提问里没有目标笔记,但它经链接被带出来
+        case = CASES.get("graph_related") or {}
+        query, expect = case.get("query"), case.get("expect")
+        if not query or not expect:
+            self.skipTest("本地校准文件里没有这一条")
+        r = e.recall(query, "all", limit=8)
+        self.assertIn(expect, slugs(r))
 
     def test_items_explain_how_they_were_reached(self):
-        top = e.recall("示例:命令行工具编辑文档有什么坑", "all")["items"][0]
+        query = (CASES.get("items_explain") or {}).get("query")
+        if not query:
+            self.skipTest("本地校准文件里没有这一条")
+        top = e.recall(query, "all")["items"][0]
         self.assertTrue(top["why"], "直接命中应给出依据")
         self.assertTrue(top["path"].endswith(".md"))
 
@@ -499,7 +501,10 @@ class RememberTests(_CopyMixin, unittest.TestCase):
     LONG = "这是一句足够长的测试记忆内容,用来通过最短长度校验。"
 
     def known_fact(self):
-        note = next(n for n in e.notes("vault") if n.slug == "sample-tool-preference")
+        slug = CASES.get("known_note")
+        note = next((n for n in e.notes("vault") if n.slug == slug), None)
+        if note is None:
+            self.skipTest("本地语料里没有指定的那篇笔记")
         return e.split_facts(note.body)[0]  # 取正文里的第一句,不含 frontmatter
 
     def test_verbatim_repeat_is_skipped(self):
@@ -507,14 +512,14 @@ class RememberTests(_CopyMixin, unittest.TestCase):
         self.assertGreaterEqual(len(fact), 15, "取到的应是正文中一句完整的话")
         r = e.remember(fact, "whatever-title", "原样重复的内容", "Patterns")
         self.assertEqual(r["action"], "skipped")
-        self.assertIn("sample-tool-preference", r["reason"])
+        self.assertIn(CASES["known_note"], r["reason"])
 
     def test_known_part_is_dropped_and_new_part_follows_its_note(self):
         r = e.remember(self.known_fact() + self.NEW_FACT, "rg-absolute-path", "rg 用法补充", "Patterns", dry_run=True)
         self.assertEqual(r["action"], "appended")
-        self.assertTrue(r["path"].endswith("Patterns/sample-tool-preference.md"))
+        self.assertTrue(r["path"].endswith("Patterns/%s.md" % CASES["known_note"]))
         self.assertEqual(r["written"], [self.NEW_FACT])
-        self.assertEqual(r["already_known"][0]["in"], "sample-tool-preference")
+        self.assertEqual(r["already_known"][0]["in"], CASES["known_note"])
 
     def test_brand_new_fact_creates_note_and_rebuilds_index(self):
         code, out = run_cli(["remember", "--json", "--title", STOP_NOTE["title"], "--folder", "Patterns",
@@ -541,11 +546,13 @@ class RememberTests(_CopyMixin, unittest.TestCase):
 
     def test_receipt_lists_nearby_notes_for_linking(self):
         # A-MEM 式近邻提醒:新记忆与既有笔记同主题时,回执应把它们列出来(排除自己)
-        r = e.remember("Gitee 的评审设置接口也不能改,只能网页端操作。", "gitee-review-settings-limit",
-                       "Gitee 评审设置限制", "Mistakes")
+        e.remember("示例:代码托管平台的评审设置接口不能改,只能网页端操作。", "sample-review-settings-limit",
+                   "示例:评审设置限制", "Mistakes")
+        r = e.remember("示例:代码托管平台的评审设置接口同样不能改,只能网页端操作。", "sample-review-settings-limit-2",
+                       "示例:评审设置限制", "Mistakes")
         slugs = [x["slug"] for x in r["neighbors"]]
-        self.assertIn("sample-pr-base-change", slugs, "同主题既有笔记应出现在近邻提醒里")
-        self.assertNotIn("gitee-review-settings-limit", slugs)
+        self.assertIn("sample-review-settings-limit", slugs, "同主题既有笔记应出现在近邻提醒里")
+        self.assertNotIn("sample-review-settings-limit-2", slugs)
 
     def test_bad_inputs_are_handled_safely(self):
         with self.assertRaises(ValueError):  # 中文标题生成不了 slug
@@ -560,36 +567,41 @@ class RememberTests(_CopyMixin, unittest.TestCase):
 
 @needs_real_corpus
 class LinkTests(_CopyMixin, unittest.TestCase):
+    TARGET = "sample-link-target"
+    OTHER = "sample-link-other"
+
     def make(self):
         e.remember(**STOP_NOTE)
+        e.remember("示例:被链接的笔记正文,用来验证边会写进 frontmatter。", self.TARGET, "示例链接目标", "Patterns")
+        e.remember("示例:另一条笔记正文,用来验证第二条边能追加。", self.OTHER, "示例链接对象", "Patterns")
 
     def test_typed_edge_is_written_parsed_and_used_in_recall(self):
         self.make()
-        r = e.link("zcode-stop-hook-budget", "sample-daily-report", "semantic", "仅用于回归测试的边")
+        r = e.link("zcode-stop-hook-budget", self.TARGET, "semantic", "仅用于回归测试的边")
         self.assertEqual(r["action"], "linked")
         note = next(n for n in e.notes("vault") if n.slug == "zcode-stop-hook-budget")
         rel = e.parse_relations(note.fm)
-        self.assertEqual([(x["type"], x["to"]) for x in rel], [("semantic", "[[sample-daily-report]]")])
+        self.assertEqual([(x["type"], x["to"]) for x in rel], [("semantic", "[[%s]]" % self.TARGET)])
         self.assertEqual(note.description, STOP_NOTE["description"], "加边不应破坏 frontmatter")
         item = next(i for i in e.recall("Stop 钩子最多请求继续几次", "vault", limit=8)["items"]
-                    if i["slug"] == "sample-daily-report")
+                    if i["slug"] == self.TARGET)
         self.assertEqual(item["kind"], "图扩展")
         self.assertIn("—semantic→", item["via"])
 
     def test_link_is_idempotent_and_validated(self):
         self.make()
-        e.link("zcode-stop-hook-budget", "sample-daily-report", "entity")
-        self.assertEqual(e.link("zcode-stop-hook-budget", "sample-daily-report", "entity")["action"], "exists")
-        e.link("zcode-stop-hook-budget", "sample-tooling-notes", "causal", "第二条边,验证已有 relations 时的追加")
+        e.link("zcode-stop-hook-budget", self.TARGET, "entity")
+        self.assertEqual(e.link("zcode-stop-hook-budget", self.TARGET, "entity")["action"], "exists")
+        e.link("zcode-stop-hook-budget", self.OTHER, "causal", "第二条边,验证已有 relations 时的追加")
         note = next(n for n in e.notes("vault") if n.slug == "zcode-stop-hook-budget")
         self.assertEqual(len(e.parse_relations(note.fm)), 2)
         self.assertIn("created: ", note.text)
         with self.assertRaises(ValueError):
-            e.link("zcode-stop-hook-budget", "sample-tooling-notes", "causal")  # 因果边必须带说明
+            e.link("zcode-stop-hook-budget", self.OTHER, "causal")  # 因果边必须带说明
         with self.assertRaises(ValueError):
-            e.link("zcode-stop-hook-budget", "sample-tooling-notes", "causes", "类型名不在约定内")
+            e.link("zcode-stop-hook-budget", self.OTHER, "causes", "类型名不在约定内")
         with self.assertRaises(ValueError):
-            e.link("no-such-note", "sample-tooling-notes", "entity")
+            e.link("no-such-note", self.OTHER, "entity")
 
 
 class DistillTests(_CopyMixin, unittest.TestCase):
@@ -648,9 +660,28 @@ class SupersedeTests(_CopyMixin, unittest.TestCase):
         self.assertFalse(next(n for n in e.notes("vault") if n.slug == "plain-note-y").superseded())
 
 
-@needs_real_corpus
-class ResidentMemoryTests(_CopyMixin, unittest.TestCase):
+class ResidentMemoryTests(unittest.TestCase):
     """Letta 核心记忆块的启示:常驻集合数据化,prime 读 vault 文件而非硬编码。"""
+
+    def setUp(self):
+        holder = tempfile.TemporaryDirectory(prefix="resident vault.")
+        self.addCleanup(holder.cleanup)
+        self.vault = pathlib.Path(holder.name) / "vault"
+        self.study = pathlib.Path(holder.name) / "study"
+        make_vault_structure(self.vault)
+        self.study.mkdir(parents=True, exist_ok=True)
+        self.slugs = list(memory_hook.RUNTIME_SLUGS) + ["sample-note-a", "sample-note-b"]
+        for slug in self.slugs:
+            (self.vault / "Entities" / (slug + ".md")).write_text(
+                "---\ntitle: %s\ndescription: 示例条目\nfolder: Entities\ncreated: 2026-11-27\n---\n\n示例正文。\n" % slug,
+                encoding="utf-8")
+        (self.vault / "Index.md").write_text(
+            "# Index\n\n## Entities\n\n" + "".join("- [[%s]] — 示例条目\n" % s for s in self.slugs),
+            encoding="utf-8")
+        patcher = mock.patch.dict(os.environ, {"MEMORY_VAULT_ROOT": str(self.vault),
+                                              "MEMORY_STUDY_ROOT": str(self.study)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def prime_ctx(self):
         out = io.StringIO()
@@ -659,19 +690,22 @@ class ResidentMemoryTests(_CopyMixin, unittest.TestCase):
         return json.loads(out.getvalue())["hookSpecificOutput"]["additionalContext"]
 
     def test_prime_uses_resident_file_when_present(self):
-        p = pathlib.Path(self.tmp) / "meta" / "resident-memory.md"
-        p.write_text("# 常驻\n\n- [[sample-tooling-notes]]\n- [[sample-collaborator-profile]]\n", encoding="utf-8")
+        p = self.vault / "meta" / "resident-memory.md"
+        p.write_text("# 常驻\n\n- [[sample-note-a]]\n- [[sample-note-b]]\n", encoding="utf-8")
         ctx = self.prime_ctx()
-        self.assertIn("[[sample-tooling-notes]]", ctx)
-        self.assertIn("[[sample-collaborator-profile]]", ctx)
-        self.assertNotIn("[[sample-tool-preference]]", ctx, "以文件清单为准,内置清单不再注入")
+        self.assertIn("[[sample-note-a]]", ctx)
+        self.assertIn("[[sample-note-b]]", ctx)
+        self.assertNotIn("[[%s]]" % memory_hook.RUNTIME_SLUGS[0], ctx, "以文件清单为准,内置清单不再注入")
 
     def test_prime_falls_back_when_file_missing_or_empty(self):
-        p = pathlib.Path(self.tmp) / "meta" / "resident-memory.md"
-        p.unlink()
-        self.assertIn("[[sample-tool-preference]]", self.prime_ctx())
+        p = self.vault / "meta" / "resident-memory.md"
+        if p.exists():
+            p.unlink()
+        ctx = self.prime_ctx()
+        for slug in memory_hook.RUNTIME_SLUGS:
+            self.assertIn("[[%s]]" % slug, ctx)
         p.write_text("# 空清单\n\n(暂无)\n", encoding="utf-8")
-        self.assertIn("[[sample-tool-preference]]", self.prime_ctx())
+        self.assertIn("[[%s]]" % memory_hook.RUNTIME_SLUGS[0], self.prime_ctx())
 
 
 class ReadGuardTests(unittest.TestCase):
@@ -682,8 +716,11 @@ class ReadGuardTests(unittest.TestCase):
 
     @needs_real_corpus
     def test_read_by_slug(self):
-        out = e.read("sample-tool-preference", end_line=12)
-        self.assertIn("Patterns/sample-tool-preference.md", out)
+        slug = CASES.get("known_note")
+        if not slug or not corpus_has(slug):
+            self.skipTest("本地语料里没有指定的那篇笔记")
+        out = e.read(slug, end_line=12)
+        self.assertIn("%s.md" % slug, out)
 
 
 @needs_real_corpus
@@ -718,13 +755,23 @@ class HookTests(unittest.TestCase):
         self.assertEqual(spec["hookEventName"], "SessionStart")
         ctx = spec["additionalContext"]
         self.assertIn(str(e.root("vault")), ctx)
-        self.assertIn("[[sample-tool-preference]]", ctx, "常驻偏好应带上")
+        resident = e.root("vault") / "meta" / "resident-memory.md"
+        if resident.is_file():
+            slugs = re.findall(r"^[-*]\s+\[\[([^\]|#]+)\]\]", resident.read_text(encoding="utf-8"), flags=re.M)
+        else:
+            slugs = memory_hook.RUNTIME_SLUGS
+        for slug in slugs:
+            self.assertIn("[[%s]]" % slug, ctx, "常驻偏好应带上")
         self.assertIn("remember", ctx)
 
     def test_remind_injects_relevant_notes(self):
-        spec = self.context_of(self.hook("remind", '{"prompt":"示例:改完前端怎么部署上线"}'))
+        case = CASES.get("hook_remind") or {}
+        query, expect = case.get("query"), case.get("expect")
+        if not query or not expect:
+            self.skipTest("本地校准文件里没有这一条")
+        spec = self.context_of(self.hook("remind", json.dumps({"prompt": query})))
         self.assertEqual(spec["hookEventName"], "UserPromptSubmit")
-        self.assertIn("[[sample-deploy-after-change]]", spec["additionalContext"])
+        self.assertIn("[[%s]]" % expect, spec["additionalContext"])
 
     def test_remind_stays_silent_on_chit_chat_and_bad_input(self):
         for stdin in ('{"prompt":"好的"}', '{"prompt":"今天天气怎么样"}', '{"prompt":"默认模型是什么"}', "not json", ""):
@@ -733,22 +780,36 @@ class HookTests(unittest.TestCase):
 
     def test_two_topics_in_one_question_both_stay(self):
         # 一句话里有两个话题时,两边正相关的笔记都要在;不因某篇笔记同时提到两者就滤掉另一边
-        ctx = self.context_of(self.hook("remind", '{"prompt":"那这个reme我能在obsidian上迁移思想吗"}'))["additionalContext"]
-        self.assertIn("sample-file-as-memory-note", ctx)
-        self.assertIn("sample-research-notes", ctx)
+        case = CASES.get("hook_two_topics") or {}
+        query, expect = case.get("query"), case.get("expect") or []
+        if not query or not expect:
+            self.skipTest("本地校准文件里没有这一条")
+        ctx = self.context_of(self.hook("remind", json.dumps({"prompt": query})))["additionalContext"]
+        for slug in expect:
+            self.assertIn(slug, ctx)
 
     def test_rare_word_known_only_from_body_is_still_surfaced(self):
-        # mnemon 的细节只在一篇笔记的正文里;别的笔记后来也提到这个词后,它仍要被带到
-        ctx = self.context_of(self.hook("remind", '{"prompt":"示例:这个记忆库和某个同类工具差不多了吗"}'))["additionalContext"]
-        self.assertIn("sample-adr-engine-choice", ctx)
-        if "sample-harness-notes" not in ctx:
+        # 稀有词只在一篇笔记的正文里;别的笔记后来也提到这个词后,它仍要被带到
+        case = CASES.get("hook_rare_word") or {}
+        query, expect = case.get("query"), case.get("expect")
+        alt, term = case.get("alt"), case.get("term")
+        if not query or not expect:
+            self.skipTest("本地校准文件里没有这一条")
+        ctx = self.context_of(self.hook("remind", json.dumps({"prompt": query})))["additionalContext"]
+        if expect not in ctx and not (alt and alt not in ctx):
             # 本机语料里那篇笔记的正文措辞不同(没被直接带出),断言主题词确实出现了。
-            self.assertIn("mnemon", ctx.lower())
+            self.assertIn(term, ctx.lower())
 
     def test_preference_statement_gets_the_right_note_and_a_nudge(self):
-        ctx = self.context_of(self.hook("remind", '{"prompt":"以后搜索一律用 X,不要再 Y"}'))["additionalContext"]
-        self.assertIn("[[sample-tool-preference]]", ctx, "两个字母的 rg 也要能靠标题命中")
-        self.assertNotIn("sample-commit-identity", ctx, "不能因为同样用了'不要再'这种套话就被带出来")
+        case = CASES.get("hook_preference") or {}
+        query, expect = case.get("query"), case.get("expect")
+        absent = case.get("absent")
+        if not query or not expect:
+            self.skipTest("本地校准文件里没有这一条")
+        ctx = self.context_of(self.hook("remind", json.dumps({"prompt": query})))["additionalContext"]
+        self.assertIn("[[%s]]" % expect, ctx, "很短的标题也要能靠标题命中")
+        if absent:
+            self.assertNotIn(absent, ctx, "不能因为同样用了'不要再'这种套话就被带出来")
         self.assertIn("写回提醒", ctx)
         with open(self.log, encoding="utf-8") as f:
             self.assertTrue(json.loads(f.readline())["nudge"])

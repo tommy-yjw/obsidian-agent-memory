@@ -23,3 +23,6 @@ __pycache__/
 
 # 本机默认库根配置(含个人路径,只留模板 local_defaults.example.json)
 /meta/local_defaults.json
+
+# 本机真实语料的召回校准用例(含真实笔记名,只留示例 real_corpus_cases.example.json)
+/meta/tests/real_corpus_cases.json

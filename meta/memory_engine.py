@@ -456,6 +456,10 @@ def _record_event(operation, params, result, status, elapsed):
             event["retrieval"] = {k: trace.get(k, 0) for k in ("scanned", "lexical_candidates", "seeds")}
         else:
             event["injection_kind"] = params["kind"]
+            metrics = params.get("metrics") or {}
+            if metrics:
+                # 计量只进日志,不进注入正文:chars / est_tokens / items 由 hook 侧算好。
+                event["injection_metrics"] = metrics
     elif status == "ok" and operation == "read":
         event["level"] = (params["level"] or "L2").strip().upper()
         event["output_chars"] = len(result)
@@ -487,12 +491,16 @@ def _record_event(operation, params, result, status, elapsed):
             stream.write(json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n")
 
 
-def record_injection(items, kind="resident"):
-    """Observe already-emitted summaries; never retrieve or read notes to count them."""
+def record_injection(items, kind="resident", metrics=None):
+    """Observe already-emitted summaries; never retrieve or read notes to count them.
+
+    metrics 可选:hook 侧算好的注入计量(chars / est_tokens / items),原样带进事件,
+    只影响日志内容,不影响注入行为与返回值。
+    """
     if os.environ.get("MEMORY_EVENTS_DISABLED") == "1" or not items:
         return
     try:
-        _record_event("inject", {"kind": kind}, {"items": items}, "ok", 0)
+        _record_event("inject", {"kind": kind, "metrics": metrics or {}}, {"items": items}, "ok", 0)
     except Exception:
         pass  # An emitted hook context must not fail because its event could not be saved.
 

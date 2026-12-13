@@ -63,6 +63,6 @@ printf '%s' '{"hook_event_name":"SessionStart","source":"startup"}' |
 
 使用外部库时,在 `python3` 前加上与钩子示例一致的 `env MEMORY_VAULT_ROOT='...' MEMORY_STUDY_ROOT='...'`。预期 stdout 是一条带 `additionalContext` 的 JSON。钩子异常会静默放行,不阻塞会话;先检查路径、解释器和库所在磁盘是否可用。召回日志位于 `~/.cache/memory_vault_hook/hints.log`,包含提示片段与命中 slug,留在本机排查即可。
 
-回归测试中,固定样例覆盖召回、英文单复数、五类关系和 Codex 钩子协议;依赖个人语料的效果校准在开源样例库中自动跳过。MCP 可通过实际 stdio 客户端调用 `memory_index` 验证,不必创建测试记忆。
+回归测试中,固定样例覆盖召回、英文单复数、五类关系和 Codex 钩子协议;依赖真实语料的效果校准由本地文件 `meta/tests/real_corpus_cases.json` 提供(已 gitignore,不入库),开源检出里自动跳过。MCP 可通过实际 stdio 客户端调用 `memory_index` 验证,不必创建测试记忆。
 
 官方参考:[Codex hooks](https://learn.chatgpt.com/docs/hooks)、[MCP](https://learn.chatgpt.com/docs/extend/mcp)、[配置文件](https://learn.chatgpt.com/docs/config-file/config-advanced)。

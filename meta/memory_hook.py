@@ -18,19 +18,12 @@ import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).absolute().parent))
 import memory_engine as e  # noqa: E402
+import injection_metrics as im  # noqa: E402  注入计量:只进日志,不进注入正文
 
 CLI = str(pathlib.Path(__file__).absolute().parent / "memory_cli.py")
 RUNTIME_SLUGS = [  # 常驻偏好回退清单:meta/resident-memory.md 缺失/为空时生效。只收通用的协作约定
-    "sample-collaborator-profile",
-    "sample-design-question-flow",
-    "sample-decision-policy",
-    "sample-pr-timing",
-    "sample-condensed-notes",
-    "sample-file-io",
-    "sample-tool-preference",
-    "sample-oneoff-analysis",
-    "sample-context-budget",
-    "sample-browser-preview",
+    "sample-user-profile",
+    "sample-rg-preference",
 ]
 def _resident_slugs():
     """常驻偏好清单(Letta 核心记忆块的启示:常驻集合数据化)。
@@ -65,7 +58,10 @@ def _emit(event, message):
 
 
 def _log(kind, **fields):
-    """每次注入记一行,方便日后调阈值;超过 512KB 自动截断保留最近 500 行;写不进去也无所谓。"""
+    """每次注入记一行,方便日后调阈值;超过 512KB 自动截断保留最近 500 行;写不进去也无所谓。
+
+    client 一律带上(取 MEMORY_CLIENT,缺省 unknown):否则注入次数无法按 harness 归因。
+    """
     try:
         os.makedirs(os.path.dirname(HINT_LOG), exist_ok=True)
         if os.path.isfile(HINT_LOG) and os.path.getsize(HINT_LOG) > MAX_LOG_BYTES:
@@ -73,8 +69,10 @@ def _log(kind, **fields):
                 tail = f.readlines()[-500:]
             with open(HINT_LOG, "w", encoding="utf-8") as f:
                 f.writelines(tail)
+        record = dict(t=time.strftime("%m-%d %H:%M"), kind=kind,
+                      client=os.environ.get("MEMORY_CLIENT", "unknown")[:40], **fields)
         with open(HINT_LOG, "a", encoding="utf-8") as f:
-            f.write(json.dumps(dict(t=time.strftime("%m-%d %H:%M"), kind=kind, **fields), ensure_ascii=False) + "\n")
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
     except OSError:
         pass
 
@@ -173,7 +171,8 @@ def prime(session_id=None):
         msg.insert(1, "⚠ 当前库根是上游仓库自带的样例影子库(SAMPLE_VAULT.md),不是真实记忆库——仅在显式指定时才会被使用。")
     if runtime:
         msg += ["常驻偏好(每轮生效,详见各条笔记):"] + runtime
-    _emit("SessionStart", "\n".join(msg))
+    text = "\n".join(msg)
+    _emit("SessionStart", text)
     # Resolve only the emitted resident slugs; avoid scanning or reading the corpus.
     items = []
     for line in runtime:
@@ -182,8 +181,12 @@ def prime(session_id=None):
             path = vault / folder / (slug + ".md")
             if path.is_file():
                 items.append({"path": str(path), "store": "vault"})
+    # 计量只落日志与事件,注入给模型看的正文一个字都没变。
+    metrics = im.measure(text, item_count=len(items), kind="prime")
+    _log("prime", chars=metrics["chars"], est_tokens=metrics["est_tokens"],
+         items=len(items), resident=len(runtime), total=total, lines=len(msg))
     with e.observation_context(session_id=session_id):
-        e.record_injection(items)
+        e.record_injection(items, kind="resident", metrics=metrics)
 
 
 def remind():
@@ -213,13 +216,16 @@ def remind():
     if nudge:
         parts.append("【记忆库·写回提醒】用户这句话里有偏好/约定/决定/踩坑类陈述。本轮回答时判断是否值得长期保留:"
                      "值得就用 remember 写入(自动去重,已存在的会跳过),不值得就不处理;不必向用户提及这条提醒。")
+    text = "\n".join(parts)
+    metrics = im.measure(text, item_count=len(injected), kind="related")
     _log("remind", prompt=prompt[:80],
          direct=[i["slug"] for i in injected if i["kind"] == "直接命中"],
          typed=[i["slug"] for i in injected if i["kind"] != "直接命中"],
-         nudge=nudge)
-    _emit("UserPromptSubmit", "\n".join(parts))
+         nudge=nudge, chars=metrics["chars"], est_tokens=metrics["est_tokens"],
+         items=metrics["items"])
+    _emit("UserPromptSubmit", text)
     with e.observation_context(session_id=session_id):
-        e.record_injection(injected, kind="related")
+        e.record_injection(injected, kind="related", metrics=metrics)
 
 
 def main():

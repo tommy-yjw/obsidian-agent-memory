@@ -210,10 +210,16 @@ CLI 以退出码 2 并在 stderr 报错;MCP 返回 `error: …`;会话钩子保�
 
 > 提示:如果客户端常驻 MCP 导致 `uv` 缓存锁争用或希望跳过每次环境解析,可用 `uv venv ~/.cache/obsidian-memory-venv && uv pip install --python ~/.cache/obsidian-memory-venv/bin/python mcp` 建一个固定 venv,再把 `command` 直接指向该 venv 的 `python`。
 
+## 注入量计量与工具面瘦身
+
+- **注入计量(只加不改)**:`meta/injection_metrics.py` 把每次注入折成可记录的数字(`chars` / `cjk_chars` / `est_tokens` / `items`);token 估算口径名 `cjk1+other4`(CJK 1 字≈1 token,其余 4 字符≈1 token,向上取整),是**量级估算而非精确 tokenize**,只用于同一口径下的前后对比。计量只写进运行时记录(事件流 `injection_metrics` 字段与 hook 注入日志),**注入给模型看的正文一个字都不改**。
+- **离线汇总**:`python3 meta/measure_injection.py`(加 `--json` / `--top N` / `--vault <路径>`)按 client、按天、按月汇总注入次数、prime/related 拆分、单次均值与 Top N 被注入条目。加计量之前写的历史记录不带计量字段,一律计入「未计量」,不用今天的库内容反推。
+- **工具面瘦身(零兼容风险)**:`meta/memory_mcp.py` 只做两件事——压缩工具描述文本、去掉 schema 里自动生成的展示性 `title` 键;**工具名、参数、类型、默认值、required 与返回结构一律不动**,校验与调用行为完全不变。`python3 meta/measure_tool_surface.py` 用 MCP 客户端经 stdio 真连一次服务器取宿主真正拿到的 `tools/list`,逐工具拆解声明体积(name + description + inputSchema);`--call` 会逐个真调一次全部工具(写操作一律 dry_run)。删工具、合并工具会改变对外接口,属于需要使用者拍板的方案,本仓库不做。
+
 ## 性能与测试
 
 - **纯 Python 性能**:无外部依赖,派生内容使用进程内 stat 缓存。2026-12-06 在约 150 篇真实记忆上用六种查询交替执行 60 次,预热后 `recall` 中位数 **5.55 ms**,P95 **9.13 ms**。结果受语料、查询和运行环境影响。
-- **88 项回归测试**(`meta/tests/test_memory_engine.py`,另有看板与注入计量各一套):覆盖原有检索、图关系、渐进读取与治理行为,新增事实更正、数字与参数区别、六进程 24 条并发追加、追加段日期/来源隔离、中文正文和换说法召回、笔记更新与压缩后重新注入、效果评测指标、软链入口的库路径及索引隔离、库根解析(显式指定 > 配置 > 本地配置文件 > 脚本所在库 > 报错留痕)与无效根的报错留痕。写操作只在临时库运行;依赖个人语料的断言在公开样例库中自动跳过。
+- **88 项回归测试**(`meta/tests/test_memory_engine.py`,另有看板与注入计量各一套):覆盖原有检索、图关系、渐进读取与治理行为,新增事实更正、数字与参数区别、六进程 24 条并发追加、追加段日期/来源隔离、中文正文和换说法召回、笔记更新与压缩后重新注入、效果评测指标、软链入口的库路径及索引隔离、库根解析(显式指定 > 配置 > 本地配置文件 > 脚本所在库 > 报错留痕)与无效根的报错留痕。写操作只在临时库运行;依赖真实语料的断言由本地校准文件 `meta/tests/real_corpus_cases.json` 提供(已 gitignore,不入库),公开检出里自动跳过。
 - **效果评测**:`python3 meta/evaluate_recall.py` 在独立临时样例库运行 16 个固定问题,报告 Recall@k、MRR@k、无关问题误触率及禁止结果命中数。`--cases <JSON路径>` 可换评测集;包含 `notes` 时临时建库,不含时只读环境变量指定的现有库。每个 case 包含 `query`、`expected` slug 列表,可附 `filters`、`store` 和 `forbidden` slug 列表。当前样例 Recall@3 与 MRR@3 均为 1,误触率为 0;这是小样例回归结果,不代表通用语义理解能力。
 
 ### 写入与更新语义
