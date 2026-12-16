@@ -25,6 +25,7 @@ TAM 用异步 LLM 管线逐会话做 L0→L3 蒸馏,效果最好,但每轮烧 to
 - **失效检测**(`superseded()` / `expired()`):读 frontmatter `status` 与 `expires` 两个字段,零成本;过期笔记在 `recall` 默认隐藏、`read` 原文仍可读(借鉴 Mem0 `expiration_date`)
 - **冲突与近邻发现**(remember 回执):相同句子才跳过,不同句子 4-gram 重合 ≥30% 标为 `possible_conflicts`,包括高度相似的否定、数字和版本更正;近邻复用 recall 融合,代码找候选、LLM 决定怎么处理
 - **相对时间守门**(SimpleMem 启发):`remember` 写入前用确定性正则检测未锚定绝对日期的相对时间词(今天/昨天/本周/下周等),默认在回执发 `warnings`,传 `--anchor-time` 自动补绝对日期锚点,防止隔几周后语义腐化
+- **生命周期活力分与旁路台账**(AWS AgentCore Memory 启发):三因子公式 `0.40·exp(-λ·t_create) + 0.35·exp(-λ·t_access) + 0.25·min(count/10, 1.0)` 按目录分设半衰期(`Sessions` 45 天、`Entities` 180 天,`Patterns/Mistakes/Decisions` 豁免衰减,避免低频关键规则/踩坑被遗忘);访问计数落在 `.memory-runtime/access_ledger.json`(支持 `MEMORY_ACCESS_LEDGER` 覆盖或关闭,绝不改写 Markdown 正本与 git 历史)。`recall` 仅作 `[0.94, 1.06]` 温和决胜因子,`doctor` 把 `< 0.30` 的低活力候选亮给人工/agent 决策归档或提炼,绝不自动删除
 - **L0/L1 渐进概览与输出预算**(`read --level L0|L1`、`overview`、`--max-chars`):借鉴 OpenViking 的三层加载与 Scroll/Context Folding 的输出护栏,确定性按需生成结构目录并统一限制工具返回字符上限(MCP 默认 12000 字符),防止记忆工具本身撑爆上下文
 
 共同模式:**代码负责"找出候选",LLM 只负责"判断内容"**——这是 mnemon"LLM-supervised"立场在新处的应用。

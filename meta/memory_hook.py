@@ -200,7 +200,7 @@ def remind():
     session_id = data.get("session_id") or data.get("conversationId") or ""
     is_long = len(prompt) > LONG_PROMPT_CHARS
     with e.observation_context(session_id=session_id):
-        r = e.recall(prompt, "all", limit=10)
+        r = e.recall(prompt, "all", limit=10, track_access=False)
     # 只带直接命中的前几篇。超长粘贴/定时任务收紧上限并跳过图扩展与写回提醒,避免无效 token 消耗。
     direct = [i for i in r["items"] if i["kind"] == "直接命中"][: (2 if is_long else MAX_HITS)]
     typed = [] if is_long else [i for i in r["items"] if i["kind"] == "图扩展" and any("—%s→" % t in i["via"] for t in TYPED)][:2]
@@ -208,6 +208,8 @@ def remind():
     nudge = False if is_long else _states_something_durable(prompt)
     if not (injected or nudge):
         return
+    if injected:
+        e.record_access([i["slug"] for i in injected])
     parts = []
     if injected:
         parts.append("【记忆库·内部背景·勿展示】相关记忆摘要(信息不足时用 memory_read 或启动提示中的 CLI read <slug> 读原文):")

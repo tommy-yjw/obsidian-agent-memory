@@ -143,6 +143,21 @@ def anchor_relative_time(fact, base_date=None):
 _NOTE_CACHE = {}    # (store, path_str) -> (sig, Note)
 _GRAPH_CACHE = {}   # corpus_sig -> (nodes, adj, und)
 _DEDUPE_CACHE = {}  # corpus_sig -> (inv, owners)
+_LEDGER_CACHE = {}  # path_str -> (sig, dict)
+
+# 生命周期活力分参数(借鉴 AWS AgentCore Memory 2026-09 三因子打分 + 分目录半衰期)
+# Patterns/Mistakes/Decisions 豁免衰减(半衰期 None),防止低频但救命的规则/踩坑被遗忘
+VITALITY_HALF_LIFE = {
+    "Sessions": 45.0,
+    "Entities": 180.0,
+    "Patterns": None,
+    "Mistakes": None,
+    "Decisions": None,
+}
+VITALITY_WEIGHTS = (0.40, 0.35, 0.25)  # (产生新鲜度, 最近访问新鲜度, 累计访问频次)
+VITALITY_FREQ_BASELINE = 10.0
+VITALITY_LOW_THRESHOLD = 0.30
+VITALITY_BOOST_RANGE = 0.12  # recall RRF 温和调权幅度: 乘数严格落在 [0.94, 1.06]
 
 
 def clear_cache():
@@ -150,6 +165,134 @@ def clear_cache():
     _NOTE_CACHE.clear()
     _GRAPH_CACHE.clear()
     _DEDUPE_CACHE.clear()
+    _LEDGER_CACHE.clear()
+
+
+def _ledger_path():
+    raw = os.environ.get("MEMORY_ACCESS_LEDGER")
+    if raw is not None:
+        s = raw.strip()
+        if not s or s.lower() in ("off", "none", "0", "false"):
+            return None
+        return pathlib.Path(os.path.expanduser(s))
+    try:
+        vault = root("vault")
+    except Exception:
+        return None
+    if not vault.is_dir():
+        return None
+    return vault / ".memory-runtime" / "access_ledger.json"
+
+
+def load_access_ledger():
+    """读取旁路访问台账({slug: {count, last}});文件不存在或异常时静默返回空表(fail-open)。"""
+    p = _ledger_path()
+    if p is None or not p.is_file():
+        return {}
+    try:
+        st = p.stat()
+        sig = (st.st_mtime_ns, st.st_size)
+        ps = str(p)
+        cached = _LEDGER_CACHE.get(ps)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        entries = raw.get("entries", raw) if isinstance(raw, dict) else {}
+        if not isinstance(entries, dict):
+            entries = {}
+        _LEDGER_CACHE.clear()
+        _LEDGER_CACHE[ps] = (sig, entries)
+        return entries
+    except Exception:
+        return {}
+
+
+def record_access(slugs, today=None):
+    """把被访问的 slug 记入旁路台账(不改 Markdown 正本、不污染 git);fail-open。"""
+    p = _ledger_path()
+    if p is None:
+        return
+    uniq = []
+    for s in slugs or ():
+        if s and s not in uniq:
+            uniq.append(s)
+    if not uniq:
+        return
+    day = today or _today()
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with _write_lock(lock_path=p.parent / ".access_ledger.lock"):
+            entries = dict(load_access_ledger())
+            for slug in uniq:
+                cur = entries.get(slug)
+                cnt = int(cur.get("count", 0)) if isinstance(cur, dict) else 0
+                entries[slug] = {"count": cnt + 1, "last": day}
+            payload = json.dumps({"version": 1, "entries": entries}, ensure_ascii=False)
+            tmp_path = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8", dir=str(p.parent),
+                    prefix=".%s." % p.name, suffix=".tmp", delete=False,
+                ) as f:
+                    tmp_path = f.name
+                    f.write(payload)
+                    f.flush()
+                os.replace(tmp_path, p)
+                tmp_path = None
+            finally:
+                if tmp_path:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+            _LEDGER_CACHE.clear()
+    except OSError:
+        pass
+
+
+def vitality(note, ledger=None, today=None):
+    """计算单篇笔记的生命周期活力分(0~1),借鉴 AWS AgentCore Memory 三因子公式:
+      Score = 0.40 * exp(-λ * t_create) + 0.35 * exp(-λ * t_access) + 0.25 * min(count/10, 1.0)
+    其中 Patterns/Mistakes/Decisions 豁免时间衰减(λ=0),永不因久未触发而被遗忘。"""
+    day_s = today or _today()
+    ref_day = datetime.date.fromisoformat(day_s)
+    created_s = note.date()
+    if created_s:
+        try:
+            age_days = max(0, (ref_day - datetime.date.fromisoformat(created_s)).days)
+        except ValueError:
+            age_days = 30
+    else:
+        age_days = 30
+    entries = ledger if ledger is not None else load_access_ledger()
+    rec = entries.get(note.slug) if isinstance(entries, dict) else None
+    count = int(rec.get("count", 0)) if isinstance(rec, dict) else 0
+    last_s = rec.get("last", "") if isinstance(rec, dict) else ""
+    if last_s:
+        try:
+            idle_days = max(0, (ref_day - datetime.date.fromisoformat(last_s)).days)
+        except ValueError:
+            idle_days = age_days
+    else:
+        idle_days = age_days
+    half_life = VITALITY_HALF_LIFE.get(note.folder) if note.store == "vault" else None
+    w_c, w_a, w_f = VITALITY_WEIGHTS
+    freq_term = min(count / VITALITY_FREQ_BASELINE, 1.0)
+    if half_life is None:
+        score = w_c + w_a + w_f * freq_term
+        exempt = True
+    else:
+        lam = math.log(2.0) / half_life
+        score = w_c * math.exp(-lam * age_days) + w_a * math.exp(-lam * idle_days) + w_f * freq_term
+        exempt = False
+    return {
+        "score": round(score, 3),
+        "exempt": exempt,
+        "half_life": half_life,
+        "age_days": age_days,
+        "idle_days": idle_days,
+        "access_count": count,
+    }
 
 
 class VaultRootError(ValueError):
@@ -981,7 +1124,8 @@ def _parse_tags_filter(tag):
 
 @_observe("recall")
 def recall(query, store="all", limit=6, min_score=3.5, hops=2, decay=0.6, expand_seeds=4,
-           folder=None, tag=None, since=None, until=None, source=None, include_expired=False):
+           folder=None, tag=None, since=None, until=None, source=None, include_expired=False,
+           track_access=True):
     """图遍历 + 词面匹配,两份排名用 RRF 融合。过不了门槛的不算种子。
     通过条件:总分 ≥ min_score,且有一条强证据(权重 ≥ 2.5),或命中多个查询词并有
     一条中等证据(权重 ≥ 2)。多个话题可以共同支持相关性,单个泛词仍不能靠堆分过关。
@@ -1019,6 +1163,8 @@ def recall(query, store="all", limit=6, min_score=3.5, hops=2, decay=0.6, expand
         "hops": [],
         "converged_at": 0,
         "superseded_demoted": 0,
+        "vitality_adjusted": 0,
+        "low_vitality_in_candidates": 0,
     }
     empty = {"query": query, "items": [], "seeds": 0, "weak": [], "trace": trace}
     if not ns or not (query or "").strip():
@@ -1132,6 +1278,19 @@ def recall(query, store="all", limit=6, min_score=3.5, hops=2, decay=0.6, expand
     for ranking, weight in ((by_lex, 0.6), (by_graph, 0.4)):
         for rank, k in enumerate(ranking, 1):
             fused[k] = fused.get(k, 0.0) + weight / (60 + rank)
+    ledger = load_access_ledger()
+    vit_map = {k: vitality(nodes[k], ledger=ledger, today=today) for k in fused}
+    trace["vitality_adjusted"] = len(vit_map)
+    trace["low_vitality_in_candidates"] = sum(
+        1 for v in vit_map.values() if not v["exempt"] and v["score"] < VITALITY_LOW_THRESHOLD
+    )
+    # 生命周期活力温和调权(借鉴 AWS AgentCore Memory 三因子打分):
+    # 乘数落在 [0.94, 1.06],仅作同档候选的决胜因子,不压倒强词面/图证据;
+    # Patterns/Mistakes/Decisions 豁免时间衰减(score >= 0.75)。
+    fused = {
+        k: v * (1.0 + VITALITY_BOOST_RANGE * (vit_map[k]["score"] - 0.5))
+        for k, v in fused.items()
+    }
     trace["superseded_demoted"] = sum(1 for k in fused if nodes[k].superseded())
     fused = {
         k: (v * 0.35 if (nodes[k].superseded() or nodes[k].expired(today)) else v)
@@ -1140,6 +1299,7 @@ def recall(query, store="all", limit=6, min_score=3.5, hops=2, decay=0.6, expand
     items = []
     for k in sorted(fused, key=lambda k: -fused[k])[:limit]:
         n = nodes[k]
+        vit = vit_map[k]
         items.append({
             "slug": n.slug,
             "store": n.store,
@@ -1151,6 +1311,8 @@ def recall(query, store="all", limit=6, min_score=3.5, hops=2, decay=0.6, expand
             "score": round(fused[k], 5),
             "lexical": round(seeds[k][0], 2) if k in seeds else 0.0,
             "graph": round(score[k], 3),
+            "vitality": vit["score"],
+            "access_count": vit["access_count"],
             "why": [e[1] for e in seeds[k][1]][:3] if k in seeds else [],
             "terms": seeds[k][2] if k in seeds else [],
             "superseded": [nodes[x].slug for x in superseded_by.get(k, [])],
@@ -1163,6 +1325,8 @@ def recall(query, store="all", limit=6, min_score=3.5, hops=2, decay=0.6, expand
                 {"date": entry["date"], "source": entry["source"], "excerpt": re.sub(r"\s+", " ", entry["text"]).strip()[:180]}
                 for entry in matched_entries[k][-3:]
             ]
+    if track_access and items:
+        record_access([it["slug"] for it in items], today=today)
     out.update(items=items, seeds=len(seeds))
     return out
 
@@ -1195,6 +1359,9 @@ def _format_trace(tr):
         lines.append("  过期隐藏: %d 篇 (用 --include-expired 可查看)" % tr["expired_hidden"])
     if tr.get("superseded_demoted"):
         lines.append("  失效降权: %d 篇" % tr["superseded_demoted"])
+    if tr.get("vitality_adjusted"):
+        lo_s = "（含 %d 篇低活力）" % tr["low_vitality_in_candidates"] if tr.get("low_vitality_in_candidates") else ""
+        lines.append("  活力调权: %d 篇候选已按三因子活力分微调 [0.94, 1.06]%s" % (tr["vitality_adjusted"], lo_s))
     return "\n".join(lines)
 
 
@@ -1594,7 +1761,7 @@ def _remember(text, title, description, folder, source="memory-engine", heading=
     # 近邻提醒(A-MEM 式):新记忆入库时列出最相关的既有笔记,提示"可能值得 link";
     # 确定性代码负责发现,建不建边由人/LLM 判断。已 link 过的目标和本篇自己不列。
     linked_slugs = {l["to"] for l in links}
-    near = [it for it in recall(" ".join(new), store="vault", limit=4)["items"]
+    near = [it for it in recall(" ".join(new), store="vault", limit=4, track_access=False)["items"]
             if it["slug"] != slug and (target is None or it["slug"] != target.slug) and it["slug"] not in linked_slugs]
     receipt["neighbors"] = [{"slug": x["slug"], "description": x["description"][:80]} for x in near[:3]]
     if folder == "Decisions":
@@ -1816,7 +1983,7 @@ def _format_note_l0_l1(rp, text, store_name, level, ns=None, note=None):
 
 
 @_observe("read")
-def read(path, start_line=1, end_line=200, store="vault", level="L2", max_chars=0):
+def read(path, start_line=1, end_line=200, store="vault", level="L2", max_chars=0, track_access=True):
     """分层读取笔记(借鉴 OpenViking L0/L1/L2 渐进加载):
     L0 = 元数据 + 一句话摘要; L1 = L0 + 带行号标题目录 + 要点预览 + 图邻域; L2 = 正文按行读取。"""
     lvl = (level or "L2").strip().upper()
@@ -1837,6 +2004,10 @@ def read(path, start_line=1, end_line=200, store="vault", level="L2", max_chars=
         rp = resolve_read(path, store)
     if not rp.is_file():
         return "not_found: %s" % path
+    if track_access:
+        hit_slug = note.slug if note is not None else (rp.stem if rp.suffix == ".md" else "")
+        if hit_slug and hit_slug not in ("Index", "AGENTS", "CLAUDE", "README", "SAMPLE_VAULT"):
+            record_access([hit_slug])
     text = note.text if note is not None else rp.read_text(encoding="utf-8", errors="replace")
     if lvl in ("L0", "L1"):
         store_name = note.store if note is not None else _store_of_path(rp)
@@ -2030,6 +2201,23 @@ def doctor(store="vault"):
         {"slug": n.slug, "folder": n.folder}
         for n in formal if len(und.get(n.key, {})) == 0 and not n.superseded() and not n.expired(today)
     ]
+    ledger = load_access_ledger()
+    low_vitality = []
+    for n in formal:
+        if n.superseded() or n.expired(today):
+            continue
+        v = vitality(n, ledger=ledger, today=today)
+        if not v["exempt"] and v["score"] < VITALITY_LOW_THRESHOLD:
+            low_vitality.append({
+                "slug": n.slug,
+                "folder": n.folder,
+                "score": v["score"],
+                "age_days": v["age_days"],
+                "idle_days": v["idle_days"],
+                "access_count": v["access_count"],
+                "description": re.sub(r"\s+", " ", n.description)[:80],
+            })
+    low_vitality.sort(key=lambda x: (x["score"], -x["idle_days"], x["slug"]))
     pending_distill = distill("vault")["pending"]
     return {
         "root": str(root("vault")),
@@ -2039,16 +2227,19 @@ def doctor(store="vault"):
         "superseded": superseded,
         "missing_frontmatter": missing_fm,
         "orphans": orphans,
+        "low_vitality": low_vitality,
         "pending_distill": pending_distill,
     }
 
 
 def format_doctor(r):
+    low_v = r.get("low_vitality", [])
     lines = [
         "# 记忆库健康巡检 (%s) — 共 %d 篇正式记忆" % (r["root"], r["total"]),
-        "- 断链: %d | 已过期: %d | 已失效(superseded): %d | 缺必填 frontmatter: %d | 孤岛笔记: %d | 待提炼 Sessions: %d" % (
+        "- 断链: %d | 已过期: %d | 已失效(superseded): %d | 缺必填 frontmatter: %d | 孤岛笔记: %d | 低活力(<%.2f): %d | 待提炼 Sessions: %d" % (
             len(r["broken_links"]), len(r["expired"]), len(r["superseded"]),
-            len(r["missing_frontmatter"]), len(r["orphans"]), len(r["pending_distill"])),
+            len(r["missing_frontmatter"]), len(r["orphans"]),
+            VITALITY_LOW_THRESHOLD, len(low_v), len(r["pending_distill"])),
     ]
     if r["broken_links"]:
         lines.append("")
@@ -2070,6 +2261,13 @@ def format_doctor(r):
         lines.append("## 孤岛笔记（零入出边，前 15 条）")
         for o in r["orphans"][:15]:
             lines.append("- [[%s]] (%s)" % (o["slug"], o["folder"]))
+    if low_v:
+        lines.append("")
+        lines.append("## 低活力记忆（衰减分 < %.2f，仅统计 Sessions/Entities，供评估归档或提炼，前 15 条）" % VITALITY_LOW_THRESHOLD)
+        for lv in low_v[:15]:
+            desc = (" — " + lv["description"]) if lv.get("description") else ""
+            lines.append("- [[%s]] (%s) — 活力 %.2f（产生 %d 天 / 闲置 %d 天 / 访问 %d 次）%s" % (
+                lv["slug"], lv["folder"], lv["score"], lv["age_days"], lv["idle_days"], lv["access_count"], desc))
     if r["pending_distill"]:
         lines.append("")
         lines.append("## 待提炼 Sessions")

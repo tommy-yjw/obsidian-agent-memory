@@ -63,12 +63,12 @@ Agent 跨会话失忆;市面方案大致分四种模式(逐项对比见 [DESIGN.
 
 | 原语 | 做什么 | 判断谁做 |
 |---|---|---|
-| `recall "问题"` | 词面匹配(罕见度加权)打分,沿带类型的边扩散两跳,RRF 融合;每篇带依据、命中词、到达路径;支持 `--folder / --tag / --since / --until / --source` 过滤、`--include-expired`、`--max-chars` 输出预算与 `--trace` 白盒检索轨迹;失效/过期笔记降权或默认隐藏 | 代码算分,agent 决定用不用 |
+| `recall "问题"` | 词面匹配(罕见度加权)打分,沿带类型的边扩散两跳,RRF 融合并按三因子生命周期活力分做 `[0.94, 1.06]` 温和决胜;每篇带依据、命中词、到达路径与活力分;支持 `--folder / --tag / --since / --until / --source` 过滤、`--include-expired`、`--max-chars` 输出预算与 `--trace` 白盒检索轨迹;失效/过期笔记降权或默认隐藏 | 代码算分,agent 决定用不用 |
 | `overview [目录或slug]` | 确定性按需生成 L1 目录语义容器概览(各目录篇数/失效数/高频标签/枢纽节点/最近更新)或单篇 L1 结构目录;配合 `read --level L0\|L1\|L2` 与 `--max-chars` 实现渐进加载与预算控制,零 LLM 成本且永不漂移 | 代码汇总结构,agent 按需下钻 L2 |
 | `remember --title --folder --desc --text` | 仅相同句子跳过;4-gram 重合 ≥30% 的不同句子提示疑似冲突,保留否定词、数字、版本与命令参数更正;支持 `--expires YYYY-MM-DD` 软过期、相对时间词提醒与 `--anchor-time`;新事实追加或新建,刷新摘要与更新时间并重建索引;回执附"近邻提醒" | LLM 写内容,代码去重落盘 |
 | `link A B <类型> "为什么"` | 记带类型的边(entity / causal / temporal / semantic / supersedes);supersedes 联动旧笔记失效标注 | LLM 判断关系,代码写入 |
 | `distill` | 列出待提炼的 Sessions 原始证据 | 代码检测,LLM 或人提炼 |
-| `doctor` | 确定性健康巡检:扫描断链 `[[wikilink]]`、已过期笔记、已失效笔记、缺必填 frontmatter、孤岛笔记与待提炼数 | 代码巡检,人或 agent 清理 |
+| `doctor` | 确定性健康巡检:扫描断链 `[[wikilink]]`、已过期笔记、已失效笔记、缺必填 frontmatter、孤岛笔记、低活力候选(`Sessions/Entities` 活力分 `< 0.30`)与待提炼数 | 代码巡检,人或 agent 清理 |
 
 ```bash
 $ python3 meta/memory_cli.py remember --title sample-tool-preference --folder Patterns \
@@ -115,6 +115,7 @@ $ python3 meta/memory_cli.py remember --title sample-tool-preference --folder Pa
 | [A-MEM](https://arxiv.org/abs/2502.12102) | 新记忆触发邻居重组 | remember 回执附近邻提醒;建不建边仍由 LLM 或人决定 |
 | [OpenViking](https://github.com/volcengine/OpenViking) | L0/L1/L2 渐进上下文加载、目录语义容器、路径限定检索与可观测检索轨迹 | 不用常驻服务和异步 LLM 边车队列(避开去重碎片与滞后);用纯确定性 `read --level L0\|L1\|L2`、`overview` 与 `recall --folder/--trace` 实时计算、零漂移 |
 | [Mem0](https://github.com/mem0ai/mem0) | `expiration_date` 软过期、写时冲突裁决(`ADD/UPDATE/NOOP`)与元数据/时间窗过滤 | 不用向量+图数据库和后台全量 LLM 抽取(避开垃圾碎片);落为 `expires` frontmatter 软隐藏、`remember` 不同句子重合≥30%的冲突候选提示与 `recall --tag/--since/--until/--source` |
+| AWS AgentCore Memory (2026-09) | 三因子记忆生命周期活力打分(产生时间 + 上次使用时间 + 访问频次) | 访问计数记入 `.memory-runtime/access_ledger.json` 旁路台账(不碰 Markdown 正本与 git);`Sessions` 45 天 / `Entities` 180 天半衰期,`Patterns/Mistakes/Decisions` 豁免衰减;`recall` 做 `[0.94, 1.06]` 温和决胜,`doctor` 输出低活力候选而不自动删除 |
 
 ## 快速开始
 
@@ -219,7 +220,7 @@ CLI 以退出码 2 并在 stderr 报错;MCP 返回 `error: …`;会话钩子保�
 ## 性能与测试
 
 - **纯 Python 性能**:无外部依赖,派生内容使用进程内 stat 缓存。2026-12-06 在约 150 篇真实记忆上用六种查询交替执行 60 次,预热后 `recall` 中位数 **5.55 ms**,P95 **9.13 ms**。结果受语料、查询和运行环境影响。
-- **88 项回归测试**(`meta/tests/test_memory_engine.py`,另有看板与注入计量各一套):覆盖原有检索、图关系、渐进读取与治理行为,新增事实更正、数字与参数区别、六进程 24 条并发追加、追加段日期/来源隔离、中文正文和换说法召回、笔记更新与压缩后重新注入、效果评测指标、软链入口的库路径及索引隔离、库根解析(显式指定 > 配置 > 本地配置文件 > 脚本所在库 > 报错留痕)与无效根的报错留痕。写操作只在临时库运行;依赖真实语料的断言由本地校准文件 `meta/tests/real_corpus_cases.json` 提供(已 gitignore,不入库),公开检出里自动跳过。
+- **92 项回归测试**(`meta/tests/test_memory_engine.py`,另有看板与注入计量各一套):覆盖原有检索、图关系、渐进读取与治理行为,新增事实更正、数字与参数区别、六进程 24 条并发追加、追加段日期/来源隔离、中文正文和换说法召回、笔记更新与压缩后重新注入、效果评测指标、软链入口的库路径及索引隔离、库根解析(显式指定 > 配置 > 本地配置文件 > 脚本所在库 > 报错留痕)、无效根报错留痕与生命周期活力分/旁路访问台账。写操作只在临时库运行;依赖真实语料的断言由本地校准文件 `meta/tests/real_corpus_cases.json` 提供(已 gitignore,不入库),公开检出里自动跳过。
 - **效果评测**:`python3 meta/evaluate_recall.py` 在独立临时样例库运行 16 个固定问题,报告 Recall@k、MRR@k、无关问题误触率及禁止结果命中数。`--cases <JSON路径>` 可换评测集;包含 `notes` 时临时建库,不含时只读环境变量指定的现有库。每个 case 包含 `query`、`expected` slug 列表,可附 `filters`、`store` 和 `forbidden` slug 列表。当前样例 Recall@3 与 MRR@3 均为 1,误触率为 0;这是小样例回归结果,不代表通用语义理解能力。
 
 ### 写入与更新语义

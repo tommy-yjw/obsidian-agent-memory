@@ -40,7 +40,10 @@ CASES = json.loads(LOCAL_CASES.read_text(encoding="utf-8")) if REAL_CORPUS else 
 
 def setUpModule():
     # Calibration can read the real vault; test traffic must not count as real usage.
-    patcher = mock.patch.dict(os.environ, {"MEMORY_EVENTS_DISABLED": "1"})
+    patcher = mock.patch.dict(os.environ, {
+        "MEMORY_EVENTS_DISABLED": "1",
+        "MEMORY_ACCESS_LEDGER": "off",
+    })
     patcher.start()
     unittest.addModuleCleanup(patcher.stop)
 
@@ -304,9 +307,11 @@ class _FixtureMixin:
         patcher = mock.patch.dict(os.environ, {
             "MEMORY_VAULT_ROOT": str(self.fixture / "vault"),
             "MEMORY_STUDY_ROOT": str(self.fixture / "study"),
+            "MEMORY_ACCESS_LEDGER": str(self.fixture / "vault" / ".memory-runtime" / "access_ledger.json"),
         })
         patcher.start()
         self.addCleanup(patcher.stop)
+        e.clear_cache()
 
     def add_note(self, slug, description="", body="", folder="Entities", store="vault"):
         path = e.root(store) / folder / (slug + ".md") if store == "vault" else e.root(store) / (slug + ".md")
@@ -1381,6 +1386,105 @@ class RecallEvaluationTests(_FixtureMixin, unittest.TestCase):
         self.assertEqual(report["forbidden_hit_cases"], 2)
         self.assertEqual(report["passed"], 1)
         self.assertEqual(report["total"], 4)
+
+
+class VitalityAndLedgerTests(_FixtureMixin, unittest.TestCase):
+    """AWS AgentCore Memory 三因子生命周期活力分 + 零侵入旁路访问台账。"""
+
+    def _add_dated(self, slug, desc, body, folder, created):
+        path = e.root("vault") / folder / (slug + ".md")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            "---\ntitle: %s\ndescription: %s\nfolder: %s\ncreated: %s\n---\n\n%s\n" % (
+                slug, json.dumps(desc, ensure_ascii=False), folder, created, body),
+            encoding="utf-8",
+        )
+        return path
+
+    def test_vitality_formula_half_lives_and_folder_exemptions(self):
+        self._add_dated("old-session", "旧会话记录", "会话记录正文。", "Sessions", "2026-06-01")
+        self._add_dated("old-entity", "旧实体记录", "实体记录正文。", "Entities", "2026-06-01")
+        self._add_dated("old-pattern", "旧规则记录", "规则记录正文。", "Patterns", "2024-01-01")
+        self._add_dated("old-mistake", "旧踩坑记录", "踩坑记录正文。", "Mistakes", "2024-01-01")
+        self._add_dated("old-decision", "旧决策记录", "决策记录正文。", "Decisions", "2024-01-01")
+        by_slug = {n.slug: n for n in e.notes("vault")}
+        today = "2026-12-16"  # 距 2026-06-01 为 198 天
+
+        v_sess = e.vitality(by_slug["old-session"], ledger={}, today=today)
+        v_ent = e.vitality(by_slug["old-entity"], ledger={}, today=today)
+        v_pat = e.vitality(by_slug["old-pattern"], ledger={}, today=today)
+        v_mis = e.vitality(by_slug["old-mistake"], ledger={}, today=today)
+        v_dec = e.vitality(by_slug["old-decision"], ledger={}, today=today)
+
+        self.assertFalse(v_sess["exempt"])
+        self.assertFalse(v_ent["exempt"])
+        self.assertEqual(v_sess["half_life"], 45.0)
+        self.assertEqual(v_ent["half_life"], 180.0)
+        self.assertLess(v_sess["score"], e.VITALITY_LOW_THRESHOLD)
+        self.assertGreater(v_ent["score"], v_sess["score"])
+        for v_ex in (v_pat, v_mis, v_dec):
+            self.assertTrue(v_ex["exempt"])
+            self.assertEqual(v_ex["score"], 0.75)
+
+        # 高频且刚访问的旧 Sessions 活力应显著回升
+        hot = e.vitality(by_slug["old-session"], ledger={"old-session": {"count": 10, "last": today}}, today=today)
+        self.assertGreater(hot["score"], 0.60)
+        self.assertEqual(hot["access_count"], 10)
+
+    def test_sidecar_ledger_tracks_recall_and_read_without_touching_markdown(self):
+        p = self._add_dated("zephyr-ledger", "Zephyrcore 台账测试", "Zephyrcore 零侵入旁路台账验证正文。", "Sessions", "2026-10-01")
+        before_text = p.read_text(encoding="utf-8")
+        before_mtime = p.stat().st_mtime_ns
+
+        with mock.patch.object(e, "_today", return_value="2026-12-16"):
+            r1 = e.recall("Zephyrcore", store="vault", limit=3)
+            self.assertEqual(r1["items"][0]["slug"], "zephyr-ledger")
+            self.assertEqual(r1["items"][0]["access_count"], 0)
+
+            # 刚 recall 过一次,台账应已记为 1
+            ledger = e.load_access_ledger()
+            self.assertEqual(ledger["zephyr-ledger"]["count"], 1)
+            self.assertEqual(ledger["zephyr-ledger"]["last"], "2026-12-16")
+
+            # read 也应累加台账
+            e.read("zephyr-ledger", store="vault", level="L0")
+            self.assertEqual(e.load_access_ledger()["zephyr-ledger"]["count"], 2)
+
+            # 再次 recall 时活力分与访问次数应上升
+            r2 = e.recall("Zephyrcore", store="vault", limit=3)
+            self.assertEqual(r2["items"][0]["access_count"], 2)
+            self.assertGreater(r2["items"][0]["vitality"], r1["items"][0]["vitality"])
+
+        # Markdown 正本内容与 mtime 丝毫未动
+        self.assertEqual(p.read_text(encoding="utf-8"), before_text)
+        self.assertEqual(p.stat().st_mtime_ns, before_mtime)
+
+    def test_recall_vitality_breaks_ties_favoring_fresh_or_active_sessions(self):
+        # 故意让旧笔记的字典序更靠前(a-old < z-new),验证活力分能打破字母序平局
+        self._add_dated("a-old-helio", "Helioflux 联调记录", "Helioflux 接口联调与排障记录。", "Sessions", "2026-01-01")
+        self._add_dated("z-new-helio", "Helioflux 联调记录", "Helioflux 接口联调与排障记录。", "Sessions", "2026-12-15")
+        with mock.patch.object(e, "_today", return_value="2026-12-16"):
+            r = e.recall("Helioflux 联调", store="vault", limit=4, track_access=False)
+        self.assertEqual(slugs(r)[:2], ["z-new-helio", "a-old-helio"])
+        self.assertGreater(r["items"][0]["vitality"], r["items"][1]["vitality"])
+        self.assertIn("活力调权:", e.format_recall(r, show_trace=True))
+
+    def test_doctor_flags_low_vitality_non_exempt_notes_only(self):
+        self._add_dated("stale-session", "陈旧阶段记录", "很久之前的临时排查记录。", "Sessions", "2026-01-01")
+        self._add_dated("stale-entity", "陈旧实体记录", "两年前未更新过的项目快照。", "Entities", "2024-01-01")
+        self._add_dated("ancient-mistake", "经典踩坑", "两年前踩过的致命坑。", "Mistakes", "2024-01-01")
+        self._add_dated("ancient-pattern", "经典规范", "两年前定下的长期规范。", "Patterns", "2024-01-01")
+        self._add_dated("fresh-session", "今日阶段记录", "今天的进展记录。", "Sessions", "2026-12-16")
+        with mock.patch.object(e, "_today", return_value="2026-12-16"):
+            r = e.doctor("vault")
+            text = e.format_doctor(r)
+        lv_slugs = [x["slug"] for x in r["low_vitality"]]
+        self.assertEqual(set(lv_slugs), {"stale-session", "stale-entity"})
+        self.assertNotIn("ancient-mistake", lv_slugs)
+        self.assertNotIn("ancient-pattern", lv_slugs)
+        self.assertNotIn("fresh-session", lv_slugs)
+        self.assertIn("低活力记忆", text)
+        self.assertIn("[[stale-session]]", text)
 
 
 if __name__ == "__main__":
