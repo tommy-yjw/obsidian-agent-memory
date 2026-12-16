@@ -209,7 +209,11 @@ def collect():
             "folders": dict(Counter(row["folder"] for row in rows)),
             "usage": usage, "daily": daily, "git": history, "malformed_events": malformed,
             "events": list(reversed(records[-100:])),
-            "health": {key: len(health[key]) for key in ("broken_links", "expired", "superseded", "missing_frontmatter", "orphans")}}
+            "health": {key: len(health[key]) for key in ("broken_links", "expired", "superseded", "missing_frontmatter", "orphans", "low_vitality")},
+            "low_vitality_notes": [
+                {"slug": x["slug"], "folder": x["folder"], "score": x["score"], "idle_days": x["idle_days"], "access_count": x["access_count"]}
+                for x in health["low_vitality"][:15]
+            ]}
 
 
 def render_html(snapshot):
@@ -519,6 +523,7 @@ noscript{display:block;margin-top:16px;color:var(--bad)}
       <div><h3>运行</h3><div class="kv" id="usage-health"></div></div>
       <div><h3>健康</h3><div class="kv" id="health"></div></div>
     </div>
+    <p class="notice" id="low-vitality-note" hidden></p>
     <p class="notice" id="clients"></p>
   </section>
 
@@ -791,8 +796,13 @@ for (const [name, n] of [
   ['失败', d.usage.errors], ['召回 P95', d.usage.p95_ms == null ? '未知' : d.usage.p95_ms + ' ms']]) {
   kv($('usage-health'), name, String(n), d.usage.errors && name === '失败' ? 'bad' : '');
 }
-for (const [name, n] of [['断链', d.health.broken_links], ['过期', d.health.expired], ['失效', d.health.superseded], ['缺字段', d.health.missing_frontmatter], ['孤岛', d.health.orphans]]) {
+for (const [name, n] of [['断链', d.health.broken_links], ['过期', d.health.expired], ['失效', d.health.superseded], ['缺字段', d.health.missing_frontmatter], ['孤岛', d.health.orphans], ['低活力', d.health.low_vitality || 0]]) {
   kv($('health'), name, String(n), n ? 'warn' : 'ok');
+}
+if (Array.isArray(d.low_vitality_notes) && d.low_vitality_notes.length) {
+  const lvEl = $('low-vitality-note');
+  lvEl.hidden = false;
+  lvEl.textContent = '低活力候选（仅 Sessions/Entities，<0.30）：' + d.low_vitality_notes.map(x => x.slug + ' (' + x.score.toFixed(2) + ' / ' + x.idle_days + '天)').join('，');
 }
 $('clients').textContent = '调用来源：' + (Object.entries(d.usage.clients).map(([k, v]) => k + ' ' + v).join('，') || '尚无事件');
 

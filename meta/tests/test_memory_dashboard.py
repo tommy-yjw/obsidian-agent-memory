@@ -33,6 +33,7 @@ class DashboardTests(unittest.TestCase):
         patch = mock.patch.dict(os.environ, {
             "MEMORY_VAULT_ROOT": str(self.vault),
             "MEMORY_STUDY_ROOT": str(self.vault / "study"),
+            "MEMORY_ACCESS_LEDGER": str(self.vault / ".memory-runtime/access_ledger.json"),
             "MEMORY_EVENTS_DISABLED": "0", "MEMORY_CLIENT": "test-client",
             "MEMORY_SESSION_ID": "", "MEMORY_REQUEST_ID": "",
         })
@@ -332,6 +333,22 @@ class DashboardTests(unittest.TestCase):
         result = dashboard.collect()
         self.assertEqual(result["usage"]["errors"], 1)
         self.assertNotIn("private-argument-marker", json.dumps(result["events"]))
+
+    def test_health_surfaces_low_vitality_sessions_and_exempts_patterns(self):
+        (self.vault / "Sessions/stale-snap.md").write_text(
+            "---\ntitle: stale-snap\ndescription: 旧会话快照\nfolder: Sessions\ncreated: 2025-01-01\n---\n\n旧记录。\n",
+            encoding="utf-8",
+        )
+        (self.vault / "Patterns/old-rule.md").write_text(
+            "---\ntitle: old-rule\ndescription: 长期规范\nfolder: Patterns\ncreated: 2024-01-01\n---\n\n长期规范。\n",
+            encoding="utf-8",
+        )
+        snapshot = dashboard.generate()
+        self.assertEqual(snapshot["health"]["low_vitality"], 1)
+        self.assertEqual([x["slug"] for x in snapshot["low_vitality_notes"]], ["stale-snap"])
+        html_page = (self.vault / "meta/memory-dashboard.html").read_text(encoding="utf-8")
+        self.assertIn("low-vitality-note", html_page)
+        self.assertIn("stale-snap", html_page)
 
 
 if __name__ == "__main__":
